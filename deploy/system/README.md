@@ -49,3 +49,7 @@ treering status         # or: pnl, pause, resume, live on|off, flatten, logs -f
 treering restart        # no password
 sudo treering-deploy    # pull origin/main, run the tests, restart between cycles
 ```
+
+If the install or the tests fail, `treering-deploy` goes back to the version that was running and does not restart the bot. Its logs are in `/var/log/treering-deploy` (root only).
+
+`treering-deploy` updates `/opt/treering` only. When a file in `deploy/system` changes, repeat its `install` line above, including for `treering-deploy` itself.
