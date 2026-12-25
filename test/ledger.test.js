@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { summarize, ledgerFlow } from "../src/ledger.js";
 
-const owner = "0x7949ebdb79c3eb302bf854579b4e3f373d6aa21b";
+const owner = "0x1111111111111111111111111111111111111111";
 const other = "0x00000000000000000000000000000000000000aa";
 const start = { since: 1000, equity: 100, upnl: 0 };
 
