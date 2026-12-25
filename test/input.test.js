@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSignal, MAX_CLOCK_SKEW_MS } from "../src/hl.js";
-import { smoothSignal, targetRows, buildOrders, isHeld, lastScores, withLastScores } from "../src/strategy.js";
+import { smoothSignal, targetRows, buildOrders, isHeld, holdStale, lastScores, withLastScores } from "../src/strategy.js";
 import { detectStopFills } from "../src/stops.js";
 import { heldAlerts } from "../src/alerts.js";
 import { initPaper, stepPaper } from "../src/paper.js";
@@ -118,4 +118,16 @@ test("network: known names in any capitalisation, unset means the default, anyth
   for (const v of ["testnet", "Testnet", "TESTNET"]) assert.equal(parseNetwork(v), "testnet");
   for (const v of [undefined, null, ""]) assert.equal(parseNetwork(v), null);
   for (const v of ["test", "main", "testnet # comment", "mainnet,testnet", " "]) assert.throws(() => parseNetwork(v), /X1_NETWORK must be "mainnet" or "testnet"/);
+});
+
+test("a coin whose own reading is old is held while current coins trade", () => {
+  const old = coin("BTC", 60, points(60).map(([t, s]) => [t - 5 * 60 * MIN, s]));
+  const plan = (sig) => { const signal = smoothSignal(holdStale(sig, 600, now), 12); return targetRows({ equity: 100, cfg, signal, current: { BTC: -30 } }).map((r) => r.actions[0]); };
+  assert.deepEqual(plan(parseSignal({ now, coins: [old, coin("ETH", -40)] }, now)), ["HOLD", "OPEN"]);
+  assert.deepEqual(plan(parseSignal({ now, coins: [coin("BTC", 60), coin("ETH", -40)] }, now)), ["FLIP-CLOSE", "OPEN"]);
+  // Exactly at the limit is still current; without history times there is nothing to check.
+  const at = (age) => holdStale(parseSignal({ now, coins: [coin("BTC", 60, [[now - age, 60]])] }, now), 600, now).held;
+  assert.deepEqual([at(600_000), at(600_001)], [[], ["BTC"]]);
+  assert.deepEqual(holdStale(parseSignal({ now, coins: [{ coin: "BTC", score: 60 }] }, now), 600, now).held, []);
+  assert.equal(holdStale(null, 600, now), null);
 });

@@ -3,7 +3,7 @@
 // trade the owner account through a trading-only API wallet. Dry-run until `live` is on.
 import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "./config.js";
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
-import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal, isHeld, lastScores, withLastScores } from "./strategy.js";
+import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal, isHeld, holdStale, lastScores, withLastScores } from "./strategy.js";
 import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
 import { detectStopFills, syncStops, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
@@ -59,7 +59,7 @@ async function alertsFor(prev, out, stopEvents) {
   const stale = /signal (stale|unavailable)/.test(out.skip ?? "");
   if (stale && !A.stale) { A.stale = true; msgs.push(`⚠️ Mood Ring signal problem, so the bot is not trading (${out.skip}). Stop-losses stay in place.`); }
   else if (!stale && A.stale && !out.error) { A.stale = false; msgs.push("✅ Signal is fresh again; trading resumed"); }
-  if (out.signalHeld) msgs.push(...heldAlerts(A, out.signalHeld));
+  if (out.signalHeld && !stale) msgs.push(...heldAlerts(A, out.signalHeld));
   const today = new Date().toISOString().slice(0, 10);
   if (out.agentValidUntil) {
     const d = (out.agentValidUntil - Date.now()) / 864e5;
@@ -100,8 +100,9 @@ async function cycle(reason) {
     // A failed signal fetch must not fail the cycle: stop upkeep, flatten and P&L do not need it.
     const [snap, sig] = await Promise.all([snapshot(info, creds.owner, markets), fetchSignal().then((s) => ({ s }), (e) => ({ err: e?.message ?? String(e) }))]);
     // Decisions use each coin's score averaged over cfg.smoothHours (rawScore keeps the reading's own).
-    const rawSignal = sig.s ?? null;
+    const rawSignal = holdStale(sig.s ?? null, cfg.maxSignalAgeSec);
     const signal = smoothSignal(rawSignal, cfg.smoothHours);
+    const reading = smoothSignal(sig.s ?? null, cfg.smoothHours); // everything received, for the dashboard and history
     const snapAt = Date.now();
     const me = snap.agents.find((a) => a.address.toLowerCase() === agent.toLowerCase());
     const day = new Date().toISOString().slice(0, 10);
@@ -124,9 +125,9 @@ async function cycle(reason) {
       mode: snap.mode, equity: snap.equity, day, dayStart, dayPnl, killed, peakEquity, drawdown: dd.dd, spot: snap.spot, positions: snap.positions, mids: snap.mids, signalMids,
       agentValidUntil: me?.validUntil ?? null, builderFeeOk: snap.builderFeeUnits >= 50, signalError: sig.err ?? null,
       // Left unset when the fetch failed, so the saved state keeps the last good reading.
-      ...(signal ? { signal: { timestamp: signal.timestamp, timestampFrom: signal.timestampFrom, coins: signal.coins.map(({ history, points, rawScore, ...c }) => (rawScore === undefined ? c : { ...c, score: rawScore, smoothScore: c.score })) } } : {}),
+      ...(signal ? { signal: { timestamp: signal.timestamp, timestampFrom: signal.timestampFrom, coins: reading.coins.map(({ history, points, rawScore, ts, ...c }) => (rawScore === undefined ? c : { ...c, score: rawScore, smoothScore: c.score })) } } : {}),
     });
-    // Traded coins whose data failed validation. Left unset when there is no signal at all.
+    // Traded coins whose data is invalid or out of date. Left unset when there is no signal at all.
     if (signal) { out.signalHeld = cfg.markets.filter((c) => isHeld(signal, c)); out.lastScores = lastScores(state.lastScores, signal); }
     if (out.signalHeld?.length) say(`unusable signal data for ${out.signalHeld.join(", ")}: holding`, { kind: "control" });
     if (signal?.timestampFrom === "server" && !warnedNoHistory) { warnedNoHistory = true; say("signal carries no history timestamps; the freshness check falls back to the server clock", { kind: "control" }); }

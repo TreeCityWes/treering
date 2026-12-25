@@ -12,6 +12,16 @@ export function findScore(signal, coin) {
 export const isHeld = (signal, coin) => !!signal?.held?.some((c) => c === coin || c === coin.split(":").at(-1));
 
 /**
+ * Mark coins whose own newest reading is older than maxAgeSec as held, even when other coins are
+ * current. A coin without history times cannot be checked and is left alone.
+ */
+export function holdStale(signal, maxAgeSec, now = Date.now()) {
+  if (!signal) return signal;
+  const old = signal.coins.filter((c) => c.ts && (now - c.ts) / 1000 > maxAgeSec).map((c) => c.coin);
+  return old.length ? { ...signal, coins: signal.coins.filter((c) => !old.includes(c.coin)), held: [...(signal.held ?? []), ...old] } : signal;
+}
+
+/**
  * Last valid score per coin (as traded on, so averaged), and a signal that uses it for held coins. A
  * stop that fills while a coin is held is then recorded against its real score, not a placeholder.
  */
