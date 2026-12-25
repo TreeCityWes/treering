@@ -31,7 +31,7 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 
 ## Requirements
 
-- Node.js 22+
+- Node.js 22.12+
 - A Hyperliquid account with USDC in perps (or unified account mode)
 - A **trading-only API wallet** (agent) authorized for that account. Agents can trade but cannot withdraw. Never give the bot your main wallet's key.
 - By default every order includes X1's 0.05% builder fee (it's their signal). Approve it once from your account, or set `"builderFee": false`.
@@ -43,8 +43,10 @@ git clone https://github.com/TreeCityWes/treering ~/treering && cd ~/treering
 npm install
 cp .env.agent.example .env.agent && chmod 600 .env.agent   # fill in, see below
 npm test
-npm run once        # one dry-run cycle: reads everything, sends nothing
+npm run once        # one cycle; sends nothing while live is off, which is the default
 ```
+
+`npm run once` follows the live switch: with live on it sends real orders, so don't use it next to a running bot.
 
 `.env.agent` (git-ignored):
 
@@ -115,6 +117,17 @@ A separate watchdog alerts if the bot stops cycling:
 cp deploy/treering-watchdog.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now treering-watchdog.timer
 ```
+
+## Reports and replays
+
+These only read data. Except for `npm run pnl`, they use the bot's own history in `data/history` (pass `--dir` for another place).
+
+| Command | Shows |
+|---|---|
+| `npm run pnl` | P&L since the start point, by coin, and the paper scoreboard (reads the account from Hyperliquid) |
+| `npm run replay` | The recorded history replayed under other settings. `-- --candles` also fetches public 1-minute prices, for stops between cycles |
+| `node scripts/day.js` | What the bot did in the last 24 hours |
+| `node scripts/edge.js` | How often the signal's direction was right |
 
 ## Project layout
 

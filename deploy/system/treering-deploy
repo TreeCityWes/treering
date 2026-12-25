@@ -1,26 +1,69 @@
 #!/bin/sh
 # Deploy a commit of the repo to /opt/treering, run the tests, and restart the bot between cycles.
+# A bot that is not running is not started.
 # Install to /usr/local/sbin/treering-deploy and run with sudo:  sudo treering-deploy [git-ref]
 # The code the bot runs is root-owned, so this (password-protected) step is the only way to change it.
 set -eu
 APP=/opt/treering
 REPO="${TREERING_REPO:-https://github.com/TreeCityWes/treering.git}"
 REF="${1:-origin/main}"
+LOG=/var/log/treering-deploy
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
-[ -d "$APP/.git" ] || git clone --quiet "$REPO" "$APP"
+install -d -m 0700 "$LOG"
+# One deploy at a time. The kernel holds the lock for as long as a process has the file open, so it is gone
+# when the deploy ends in any way, kill -9 included, and the file itself means nothing. npm ci keeps it
+# open too: if only this script is killed, the next deploy waits for its npm to stop writing. Everything
+# that could outlive the script without changing the installed files is started with 9>&-.
+command -v flock >/dev/null || { echo "flock not found (package util-linux); nothing was changed" >&2; exit 1; }
+exec 9>>"$LOG/lock"
+flock -n 9 || { echo "another treering-deploy is still running (or the npm of one that was killed); nothing was changed. Try again when it is done." >&2; exit 1; }
+[ -d "$APP/.git" ] || git clone --quiet "$REPO" "$APP" 9>&-
 cd "$APP"
-prev="$(git rev-parse HEAD)"
-git fetch --quiet origin
-build() { git checkout --quiet --detach "$1" && /usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit --silent; }
-build "$REF"
-if ! /usr/bin/node --test "test/*.test.js" >/tmp/treering-deploy-tests.log 2>&1; then
-  echo "tests failed (see /tmp/treering-deploy-tests.log); going back to $prev, bot not restarted" >&2
-  build "$prev"; exit 1
-fi
+saved="$APP/.git/node_modules.prev" # the previous version's packages, kept during a deploy
+saved_commit="$saved.commit"        # and its commit; this file exists until the deploy is complete
+# If an earlier deploy was killed, the version to go back to is the one from before it, not HEAD.
+prev="$(git rev-parse --verify --quiet "$(cat "$saved_commit" 2>/dev/null)^{commit}" || git rev-parse HEAD)"
+git fetch --quiet origin 9>&-
+# Keep the installed packages aside: going back must work without the npm registry. A copy left behind
+# by a deploy that was killed is the last complete one, so it is kept.
+if [ ! -f "$saved_commit" ]; then rm -rf "$saved"; echo "$prev" >"$saved_commit.tmp"; mv "$saved_commit.tmp" "$saved_commit"; fi
+# Every step runs even if another fails, or if the terminal is gone and nothing can be printed.
+go_back() {
+  set +e
+  trap '' INT TERM HUP PIPE
+  if [ -d "$saved" ]; then
+    rm -rf "$saved.bad"
+    [ ! -e node_modules ] || mv node_modules "$saved.bad"
+    mv "$saved" node_modules
+    rm -rf "$saved.bad"
+  fi
+  # The second try is for files left half-changed by a deploy that was killed.
+  if git checkout --quiet --detach "$prev" 2>/dev/null || git checkout --quiet --force --detach "$prev"; then
+    rm -f "$saved_commit"
+    echo "$1; went back to $prev, bot not restarted" >&2
+  else
+    echo "$1; could NOT go back to $prev: check $APP before the bot restarts" >&2
+  fi
+  exit 1
+}
+trap 'go_back "interrupted"' INT TERM HUP PIPE
+if [ ! -d "$saved" ] && [ -d node_modules ]; then mv node_modules "$saved"; fi
+git checkout --quiet --detach "$REF" || go_back "could not check out $REF"
+/usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit >"$LOG/npm.log" 2>&1 || go_back "npm ci failed (see $LOG/npm.log)"
+/usr/bin/node --test "test/*.test.js" >"$LOG/tests.log" 2>&1 9>&- || go_back "tests failed (see $LOG/tests.log)"
+trap - INT TERM HUP PIPE
+rm -f "$saved_commit"
+rm -rf "$saved"
 echo "deployed $(git rev-parse --short HEAD) (was $(git rev-parse --short "$prev"))"
-systemctl is-enabled --quiet treering.service 2>/dev/null || { echo "treering.service is not enabled; not restarting"; exit 0; }
+systemctl is-enabled --quiet treering.service 2>/dev/null 9>&- || { echo "treering.service is not enabled; not restarting"; exit 0; }
 # Do not restart in the middle of a cycle: if one is due within 20s (or just started), wait it out.
-wait="$(/usr/bin/node -e 'try{const s=JSON.parse(require("fs").readFileSync("/var/lib/treering/state.json","utf8"));const d=s.nextCycleAt-Date.now();console.log(d<20000&&d>-20000?Math.ceil((d+20000)/1000):0)}catch{console.log(0)}')"
-[ "$wait" -gt 0 ] && { echo "waiting ${wait}s for the current cycle"; sleep "$wait"; }
-systemctl restart treering.service
+wait="$(/usr/bin/node -e 'try{const s=JSON.parse(require("fs").readFileSync("/var/lib/treering/state.json","utf8"));const d=s.nextCycleAt-Date.now();console.log(d<20000&&d>-20000?Math.ceil((d+20000)/1000):0)}catch{console.log(0)}' 9>&-)"
+[ "$wait" -gt 0 ] && { echo "waiting ${wait}s for the current cycle"; sleep "$wait" 9>&-; }
+# Restart only a bot that is running. "activating" is one that systemd is about to start again after a crash.
+state="$(systemctl is-active treering.service 2>/dev/null 9>&- || true)"
+case "$state" in
+  active|activating|reloading|refreshing) ;;
+  *) echo "treering.service is not running (${state:-unknown}); not started. To start it: treering start"; exit 0 ;;
+esac
+systemctl try-restart treering.service 9>&-
 echo "restarted treering.service"

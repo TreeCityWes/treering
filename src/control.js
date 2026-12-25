@@ -1,4 +1,4 @@
-// Tiny file-based control channel between the bot service, the TUI and `npm run ctl`.
+// Tiny file-based control channel between the bot service, the TUI and `node src/ctl.js`.
 import { readFileSync, writeFileSync, renameSync, chmodSync, existsSync, appendFileSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { PATHS, FILE_MODE, ensureDataDir } from "./config.js";
 
