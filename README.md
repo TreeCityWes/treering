@@ -49,10 +49,12 @@ npm run once        # one dry-run cycle: reads everything, sends nothing
 `.env.agent` (git-ignored):
 
 ```sh
-X1_ACCOUNT_ADDRESS=0xYourMainAccount      # the account that holds the funds
-X1_AGENT_PRIVATE_KEY=0xApiWalletKey       # trading-only API wallet
-X1_NETWORK=mainnet                        # or testnet
+X1_ACCOUNT_ADDRESS=0xYourMainAccount
+X1_AGENT_PRIVATE_KEY=0xApiWalletKey
+X1_NETWORK=mainnet
 ```
+
+The account is the one that holds the funds; the key is the trading-only API wallet's. `X1_NETWORK` is `mainnet` (the default) or `testnet`; the bot refuses to start on anything else. Put nothing after a value on its line, comments included.
 
 Optional `config.json` (defaults shown):
 

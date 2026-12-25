@@ -111,3 +111,11 @@ test("isHeld matches a dex market by its bare name; alerts fire on changes only"
   assert.deepEqual(heldAlerts(A, ["BTC", "ETH"]), []);
   assert.match(heldAlerts(A, [])[0], /valid again/);
 });
+
+test("network: known names in any capitalisation, unset means the default, anything else is refused", async () => {
+  const { parseNetwork } = await import("../src/config.js");
+  for (const v of ["mainnet", "Mainnet", "MAINNET", " mainnet "]) assert.equal(parseNetwork(v), "mainnet");
+  for (const v of ["testnet", "Testnet", "TESTNET"]) assert.equal(parseNetwork(v), "testnet");
+  for (const v of [undefined, null, ""]) assert.equal(parseNetwork(v), null);
+  for (const v of ["test", "main", "testnet # comment", "mainnet,testnet", " "]) assert.throws(() => parseNetwork(v), /X1_NETWORK must be "mainnet" or "testnet"/);
+});
