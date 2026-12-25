@@ -123,10 +123,15 @@ test("isHeld matches a dex market by its bare name; alerts fire on changes only"
   assert.ok(!isHeld({ held: ["GOLD"] }, "BTC"));
   assert.ok(!isHeld({ coins: [] }, "BTC"));
   const A = {};
-  assert.deepEqual(heldAlerts(A, []), []);
-  assert.match(heldAlerts(A, ["ETH", "BTC"])[0], /BTC, ETH/);
-  assert.deepEqual(heldAlerts(A, ["BTC", "ETH"]), []);
-  assert.match(heldAlerts(A, [])[0], /valid again/);
+  assert.deepEqual(heldAlerts(A, [], now), []);
+  assert.match(heldAlerts(A, ["ETH", "BTC"], now)[0], /BTC, ETH/);
+  assert.deepEqual(heldAlerts(A, ["BTC", "ETH"], now), []);
+  // BTC switches every 15 minutes for a day: nothing more is sent about it, and ETH clears once.
+  const sent = [];
+  for (let i = 1; i <= 96; i++) sent.push(...heldAlerts(A, i % 2 ? [] : ["BTC"], now + i * 15 * MIN));
+  assert.deepEqual([sent.length, /ETH is valid again/.test(sent[0])], [1, true]);
+  assert.deepEqual(heldAlerts(A, ["SOL"], now + 24.5 * 60 * MIN).map((m) => /for SOL\./.test(m)), [true]);
+  assert.match(heldAlerts(A, [], now + 40 * 60 * MIN)[0], /BTC, SOL is valid again/);
 });
 
 test("network: known names in any capitalisation, unset means the default, anything else is refused", async () => {

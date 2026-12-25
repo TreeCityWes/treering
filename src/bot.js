@@ -59,7 +59,7 @@ async function alertsFor(prev, out, stopEvents) {
   const stale = /signal (stale|unavailable)/.test(out.skip ?? "");
   if (stale && !A.stale) { A.stale = true; msgs.push(`⚠️ Mood Ring signal problem, so the bot is not trading (${out.skip}). Stop-losses stay in place.`); }
   else if (!stale && A.stale && !out.error) { A.stale = false; msgs.push("✅ Signal is fresh again; trading resumed"); }
-  if (out.signalHeld && !stale) msgs.push(...heldAlerts(A, out.signalHeld));
+  if (out.signalHeld && !stale) msgs.push(...heldAlerts(A, out.signalHeld, out.ts));
   const today = new Date().toISOString().slice(0, 10);
   if (out.agentValidUntil) {
     const d = (out.agentValidUntil - Date.now()) / 864e5;
