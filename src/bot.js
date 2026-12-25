@@ -162,8 +162,8 @@ async function cycle(reason) {
     try {
     // Without a fresh signal, stop fills are still detected (scored with the last known reading) but no block is lifted.
     if (sc.enabled) for (const e of await detectStopFills({ info, owner: creds.owner, book, positions: snap.positions, signal: signal ?? (state.signal ? { ...state.signal, coins: state.signal.coins.map((c) => ({ ...c, score: c.smoothScore ?? c.score })) } : { coins: [] }), sc, now: Date.now(), canRelease: !!signal })) { say(e.msg, e); if (e.stop) stopEvents.push(e); }
-    if (sc.enabled && overdue(expecting, Date.now()).length) dropUndone(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now());
     out.stopEvents = stopEvents;
+    if (sc.enabled && overdue(expecting, Date.now()).length) dropUndone(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now());
     } catch (e) { out.stopFillsError = e?.message ?? String(e); out.stopEvents = stopEvents; say(`checking stop fills failed: ${out.stopFillsError}`, { kind: "error" }); }
     // A position that is gone takes its trailing stop with it, before the coin can be opened again.
     for (const coin of Object.keys(book.trail)) if (!snap.positions[coin]?.szi) delete book.trail[coin];
