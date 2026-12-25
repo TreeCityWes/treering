@@ -17,14 +17,21 @@ export function readJson(path, fallback) {
   try { return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : fallback; } catch { return fallback; }
 }
 
+/** Run a write that must not stop the bot. Returns false (and logs to the console) when it fails. */
+export function attempt(what, fn) {
+  try { fn(); return true; } catch (e) { console.error(`${what} failed: ${e.message}`); return false; }
+}
+
 export const readControl = () => ({ ...DEFAULT_CONTROL, ...readJson(PATHS.control, {}) });
 export function updateControl(patch) { const next = { ...readControl(), ...patch }; writeJson(PATHS.control, next); return next; }
+/** Ask the bot to flatten. The time goes with it: a request is only good for a few minutes (flattenStale). */
+export const requestFlatten = () => updateControl({ flatten: true, flattenAt: Date.now() });
 export const readState = () => readJson(PATHS.state, null);
 
 export function logEvent(event) {
-  ensureDataDir();
   const line = { ts: Date.now(), ...event };
-  appendFileSync(PATHS.log, JSON.stringify(line) + "\n", { mode: FILE_MODE });
+  // Called between sending orders and placing stops, so it must never throw (a full disk, say).
+  attempt("event log", () => { ensureDataDir(); appendFileSync(PATHS.log, JSON.stringify(line) + "\n", { mode: FILE_MODE }); });
   return line;
 }
 

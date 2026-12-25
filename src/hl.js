@@ -1,6 +1,7 @@
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { privateKeyToAccount } from "viem/accounts";
 import { SIGNAL_URL, X1_BUILDER } from "./config.js";
+import { orderStatuses } from "./orders.js";
 
 /** Read-only client: public info calls need no key. */
 export function makeInfo(network) {
@@ -16,23 +17,33 @@ export function makeClients({ owner, key, network }) {
   return { agent: account.address, info: new InfoClient({ transport }), exchange: new ExchangeClient({ transport, wallet: account, isTestnet }) };
 }
 
-/** asset id + size decimals for each configured market (xyz = HIP-3 builder dex). */
-export async function loadMarkets(info, coins) {
+/**
+ * asset id + size decimals for each market (xyz = HIP-3 builder dex). A market that is missing or
+ * delisted is an error if it is in `required`; otherwise it is left out and reported to onSkip.
+ */
+export async function loadMarkets(info, coins, { required = coins, onSkip = () => {} } = {}) {
   const dexes = [...new Set(coins.map((c) => (c.includes(":") ? c.split(":")[0] : "")))];
   const perpDexs = await info.perpDexs();
   const out = {};
   for (const dex of dexes) {
-    const meta = await info.meta(dex ? { dex } : undefined);
     const dexIdx = dex ? perpDexs.findIndex((d) => d?.name === dex) : 0;
-    if (dex && dexIdx < 1) throw new Error(`Unknown perp dex ${dex}`);
+    if (dex && dexIdx < 1) {
+      if (required.some((c) => c.startsWith(`${dex}:`))) throw new Error(`Unknown perp dex ${dex}`);
+      continue;
+    }
+    const meta = await info.meta(dex ? { dex } : undefined);
     meta.universe.forEach((u, i) => {
       if (!coins.includes(u.name)) return;
-      if (u.isDelisted) throw new Error(`${u.name} is delisted`);
+      if (u.isDelisted) {
+        if (required.includes(u.name)) throw new Error(`${u.name} is delisted`);
+        return;
+      }
       out[u.name] = { asset: dex ? 100000 + dexIdx * 10000 + i : i, szDecimals: u.szDecimals, maxLeverage: u.maxLeverage, dex };
     });
   }
-  const missing = coins.filter((c) => !out[c]);
-  if (missing.length) throw new Error(`Markets not found on Hyperliquid: ${missing.join(", ")}`);
+  const missing = coins.filter((c) => !out[c]), needed = missing.filter((c) => required.includes(c));
+  if (needed.length) throw new Error(`Markets not found on Hyperliquid: ${needed.join(", ")}`);
+  if (missing.length) onSkip(missing);
   return out;
 }
 
@@ -121,17 +132,14 @@ export async function minuteCandles(info, coins, from, to) {
 export async function sendOrders(exchange, orders, builderFee) {
   const req = { orders: orders.map((o) => o.wire), grouping: "na" };
   if (builderFee) req.builder = X1_BUILDER;
-  // The SDK throws when any order in the batch is rejected; Hyperliquid still processes the others.
-  // Turn that into per-order results so one rejection never aborts the cycle (or the stop sync).
+  // Never throws, so one rejection cannot abort the cycle (or the stop sync). `unknown` marks a request
+  // that got no answer from the exchange, such as a timeout: the orders may still have gone through.
   let statuses;
-  try { statuses = (await exchange.order(req)).response?.data?.statuses ?? []; }
-  catch (e) {
-    statuses = e?.response?.response?.data?.statuses;
-    if (!Array.isArray(statuses)) return orders.map((o) => ({ coin: o.coin, tag: o.tag, error: e.message ?? String(e) }));
-  }
-  return statuses.map((s, i) => ({
-    coin: orders[i].coin, tag: orders[i].tag,
-    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx) } : {}),
+  try { statuses = await orderStatuses(exchange, req); }
+  catch (e) { return orders.map((o) => ({ coin: o.coin, tag: o.tag, error: e.message ?? String(e), ...(e?.name === "ApiRequestError" ? {} : { unknown: true }) })); }
+  return orders.map((o, i) => [o, statuses[i] ?? { error: "no result for this order" }, !statuses[i]]).map(([o, s, unknown]) => ({
+    coin: o.coin, tag: o.tag, ...(unknown ? { unknown } : {}),
+    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx), oid: s.filled.oid } : {}),
     ...(s.resting ? { resting: s.resting.oid } : {}),
     ...(s.error ? { error: s.error } : {}),
   }));

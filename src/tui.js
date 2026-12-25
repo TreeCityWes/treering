@@ -2,7 +2,7 @@
 // Treering dashboard. Zero-dependency ANSI TUI that reads the bot's state file,
 // pulls the public Mood Ring signal itself, and controls the bot via data/control.json.
 import { fetchSignal } from "./hl.js";
-import { readControl, updateControl, readState, tailEvents } from "./control.js";
+import { readControl, updateControl, requestFlatten, readState, tailEvents } from "./control.js";
 import { DATA_DIR, loadConfig } from "./config.js";
 import { ESC, setColorMode, bold } from "./tui/ansi.js";
 import { C } from "./tui/widgets.js";
@@ -55,7 +55,7 @@ function onKey(k) {
     if (ctl.live) { updateControl({ live: false }); flash(C.warn("dry-run: orders are planned, never sent")); }
     else ask(`Go LIVE? The bot will send REAL orders on ${readState()?.network ?? cfg?.network ?? "mainnet"} with your API wallet.`, () => { updateControl({ live: true }); flash(bold(C.down("LIVE trading on"))); });
   } else if (k === "r") { updateControl({ runNow: true }); flash(C.info("cycle requested")); }
-  else if (k === "f") ask("FLATTEN? Market-close every position the bot can trade, then pause.", () => { updateControl({ flatten: true }); flash(C.warn("flatten requested")); });
+  else if (k === "f") ask("FLATTEN? Market-close every position the bot can trade, then pause.", () => { requestFlatten(); flash(C.warn("flatten requested")); });
   render();
 }
 
