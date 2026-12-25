@@ -47,9 +47,10 @@ For an offsite copy put `TREERING_BACKUP_REMOTE=<rclone destination>` in `/etc/t
 treering tui            # dashboard
 treering status         # or: pnl, pause, resume, live on|off, flatten, logs -f
 treering restart        # no password
-sudo treering-deploy    # pull origin/main, run the tests, restart between cycles
+sudo treering-deploy    # pull origin/main, run the tests, restart between cycles if it is running
 ```
 
 If the install or the tests fail, `treering-deploy` goes back to the version that was running and does not restart the bot. Its logs are in `/var/log/treering-deploy` (root only).
+A bot that is stopped stays stopped: the deploy says so, and `treering start` starts it. Only one deploy runs at a time; a second one exits without changing anything.
 
 `treering-deploy` updates `/opt/treering` only. When a file in `deploy/system` changes, repeat its `install` line above, including for `treering-deploy` itself.
