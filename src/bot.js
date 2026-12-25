@@ -3,7 +3,7 @@
 // trade the owner account through a trading-only API wallet. Dry-run until `live` is on.
 import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "./config.js";
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
-import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal, isHeld, holdStale, lastScores, withLastScores } from "./strategy.js";
+import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal, isHeld, holdStale, holdNoHistory, lastScores, withLastScores } from "./strategy.js";
 import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
 import { detectStopFills, syncStops, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
@@ -100,7 +100,7 @@ async function cycle(reason) {
     // A failed signal fetch must not fail the cycle: stop upkeep, flatten and P&L do not need it.
     const [snap, sig] = await Promise.all([snapshot(info, creds.owner, markets), fetchSignal().then((s) => ({ s }), (e) => ({ err: e?.message ?? String(e) }))]);
     // Decisions use each coin's score averaged over cfg.smoothHours (rawScore keeps the reading's own).
-    const rawSignal = holdStale(sig.s ?? null, cfg.maxSignalAgeSec);
+    const rawSignal = holdNoHistory(holdStale(sig.s ?? null, cfg.maxSignalAgeSec), cfg.smoothHours);
     const signal = smoothSignal(rawSignal, cfg.smoothHours);
     const reading = smoothSignal(sig.s ?? null, cfg.smoothHours); // everything received, for the dashboard and history
     const snapAt = Date.now();
@@ -127,7 +127,7 @@ async function cycle(reason) {
       // Left unset when the fetch failed, so the saved state keeps the last good reading.
       ...(signal ? { signal: { timestamp: signal.timestamp, timestampFrom: signal.timestampFrom, coins: reading.coins.map(({ history, points, rawScore, ts, ...c }) => (rawScore === undefined ? c : { ...c, score: rawScore, smoothScore: c.score })) } } : {}),
     });
-    // Traded coins whose data is invalid or out of date. Left unset when there is no signal at all.
+    // Traded coins whose data is invalid, out of date or without history. Left unset when there is no signal at all.
     if (signal) { out.signalHeld = cfg.markets.filter((c) => isHeld(signal, c)); out.lastScores = lastScores(state.lastScores, signal); }
     if (out.signalHeld?.length) say(`unusable signal data for ${out.signalHeld.join(", ")}: holding`, { kind: "control" });
     if (signal?.timestampFrom === "server" && !warnedNoHistory) { warnedNoHistory = true; say("signal carries no history timestamps; the freshness check falls back to the server clock", { kind: "control" }); }

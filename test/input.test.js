@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSignal, MAX_CLOCK_SKEW_MS } from "../src/hl.js";
-import { smoothSignal, targetRows, buildOrders, isHeld, holdStale, lastScores, withLastScores } from "../src/strategy.js";
+import { smoothSignal, targetRows, buildOrders, isHeld, holdStale, holdNoHistory, lastScores, withLastScores } from "../src/strategy.js";
 import { detectStopFills } from "../src/stops.js";
 import { heldAlerts } from "../src/alerts.js";
 import { initPaper, stepPaper } from "../src/paper.js";
@@ -152,4 +152,39 @@ test("a coin whose own reading is old is held while current coins trade", () => 
   assert.deepEqual([at(600_000), at(600_001)], [[], ["BTC"]]);
   assert.deepEqual(holdStale(parseSignal({ now, coins: [{ coin: "BTC", score: 60 }] }, now), 600, now).held, []);
   assert.equal(holdStale(null, 600, now), null);
+});
+
+/** The signal as a cycle prepares it, and the plan made from it. */
+const prepare = (coins, hours = 12) => smoothSignal(holdNoHistory(holdStale(parseSignal({ now, coins }, now), 600, now), hours), hours);
+const actions = (signal, current = {}) => targetRows({ equity: 100, cfg, signal, current }).map((r) => r.actions[0]);
+
+test("a coin with no usable history is held, with its re-entry block, while the others trade", async () => {
+  const t = now - 60 * MIN, eth = coin("ETH", -40);
+  const isoTimes = points(60).map(([x, s]) => [new Date(x).toISOString(), s]);
+  for (const h of [[], isoTimes, points(60).map(([x]) => [x, "60"]), [null, {}, "x"], "n/a", null, undefined, points(null), [[t - 13 * 60 * MIN, 60], [now, null]]]) {
+    const what = JSON.stringify(h)?.slice(0, 60), signal = prepare([{ coin: "BTC", score: 60, history: h }, eth]);
+    assert.deepEqual(signal.held, ["BTC"], what);
+    assert.deepEqual(actions(signal), ["SKIP", "OPEN"], what);
+    assert.deepEqual(actions(signal, { BTC: -30 }), ["HOLD", "OPEN"], what); // 60 would flip it
+    const book = { trail: {}, oids: {}, blocks: { BTC: { side: -1, weight: -0.6 } }, lastCheck: 0 };
+    await detectStopFills({ info: {}, owner: "0x0", book, positions: {}, signal, sc, now });
+    assert.ok(book.blocks.BTC, what);
+  }
+  assert.deepEqual(prepare([{ coin: "BTC", score: null, history: [] }, eth]).held, ["BTC"]);
+});
+
+test("a coin new to the feed is held until its first reading, then trades on the readings it has", () => {
+  const eth = coin("ETH", -40);
+  assert.deepEqual(prepare([coin("BTC", 60, []), eth]).held, ["BTC"]);
+  const signal = prepare([coin("BTC", 60, [[now - MIN, 60]]), eth]);
+  assert.deepEqual([signal.held, actions(signal)], [[], ["OPEN", "OPEN"]]);
+});
+
+test("a feed without any history holds every coin, unless the raw score is what is traded on", () => {
+  const bare = [{ coin: "BTC", score: 60 }, { coin: "ETH", score: -40 }];
+  assert.deepEqual([prepare(bare).held, actions(prepare(bare), { BTC: -30 })], [["BTC", "ETH"], ["HOLD", "SKIP"]]);
+  assert.deepEqual([prepare(bare, 0).held, actions(prepare(bare, 0))], [[], ["OPEN", "OPEN"]]);
+  // Raw score, but only one coin lacks history: its age is unknown.
+  assert.deepEqual(prepare([bare[0], coin("ETH", -40)], 0).held, ["BTC"]);
+  assert.equal(holdNoHistory(null, 12), null);
 });

@@ -27,7 +27,7 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
-| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score or a history value out of range, or whose own newest reading is over 10 minutes old, is held, with its stop kept, until its data is good again |
+| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score, a history value out of range or no usable history to average, or whose own newest reading is over 10 minutes old, is held, with its stop and re-entry block kept, until its data is good again. |
 
 ## Requirements
 
@@ -63,7 +63,7 @@ node --input-type=module -e '
 import { fetchSignal } from "./src/hl.js";
 const s = await fetchSignal();
 console.log(s.coins.length, "coins, held:", s.held);
-for (const c of s.coins) if (c.points.length) console.log(c.coin, Math.round((Date.now() - c.points.at(-1)[0]) / 60000), "min old");'
+for (const c of s.coins) console.log(c.coin, c.points.length ? `${Math.round((Date.now() - c.points.at(-1)[0]) / 60000)} min old` : "no history: held");'
 ```
 
 Optional `config.json` (defaults shown):
