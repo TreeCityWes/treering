@@ -39,8 +39,10 @@ export async function loadMarkets(info, coins) {
 // Clock difference allowed between the feed and this machine before a reading counts as future-dated.
 export const MAX_CLOCK_SKEW_MS = 120_000;
 const validScore = (s) => Number.isFinite(s) && Math.abs(s) <= 100;
-// A history entry is [time, score]; a null score means "no reading then".
-const validPoint = (h, now) => Array.isArray(h) && Number.isFinite(h[0]) && h[0] > 0 && h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null || validScore(h[1]));
+// A history entry is [time, score], with null for "no reading then". One that isn't is skipped; one with a number out of range
+// makes the coin unusable, because the number may be wrong in more places than that one.
+const isPoint = (h) => Array.isArray(h) && Number.isFinite(h[0]) && h[0] > 0 && (h[1] === null || typeof h[1] === "number");
+const inRange = (h, now) => h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null || validScore(h[1]));
 
 /**
  * Shape the signal payload. `timestamp` is when the scores were last computed: the newest point in
@@ -49,23 +51,24 @@ const validPoint = (h, now) => Array.isArray(h) && Number.isFinite(h[0]) && h[0]
  * fallback (`timestampFrom: "server"`) when the payload carries no history.
  *
  * The score and every history point are checked, because decisions use the average of the history.
- * A coin with any invalid value is left out and listed in `held`: its position is held and its
- * re-entry block stays, since nothing is known about it. A payload with no usable coin or no usable
- * time throws, which the bot treats as "signal unavailable".
+ * A coin with an invalid score, or a history value out of range, is left out and listed in `held`: its
+ * position is held and its re-entry block stays, since nothing is known about it. History entries of the
+ * wrong shape are skipped. A payload with no usable coin or no usable time throws, which the bot treats
+ * as "signal unavailable".
  */
 export function parseSignal(data, now = Date.now()) {
   if (!Array.isArray(data?.coins) || !data.coins.length) throw new Error("Signal API returned no coins");
   let dataTs = 0;
-  const held = [];
+  const held = [], points = (c) => (Array.isArray(c.history) ? c.history.filter(isPoint) : []);
   const coins = data.coins
     .filter((c) => {
       if (!c || typeof c.coin !== "string") return false;
-      const ok = (c.score === null || validScore(c.score)) && (!Array.isArray(c.history) || c.history.every((h) => validPoint(h, now)));
+      const ok = (c.score === null || validScore(c.score)) && points(c).every((h) => inRange(h, now));
       if (!ok) held.push(c.coin);
       return ok;
     })
     .map((c) => {
-      const hist = Array.isArray(c.history) ? c.history : [];
+      const hist = points(c);
       const ts = hist.reduce((n, h) => Math.max(n, h[0]), 0);
       if (ts > dataTs) dataTs = ts;
       return { coin: c.coin, score: c.score, label: c.label, tradersLong: c.tradersLong, tradersShort: c.tradersShort,

@@ -25,9 +25,20 @@ test("valid data: every coin is used and none is held", () => {
   assert.deepEqual(d.orders.map((o) => `${o.tag} ${o.coin}`), ["OPEN BTC", "OPEN ETH"]);
 });
 
-test("a coin with an invalid history point is held: no open, flip or close, and other coins carry on", () => {
+test("history entries of the wrong shape are skipped, and the coin trades on the rest", () => {
+  const t = now - 300 * MIN, clean = decide([coin("BTC", 60, points(60).filter((_, i) => i !== 100)), coin("ETH", -40)]);
+  for (const p of [[t, "50"], [t, "n/a"], [t], [null, 50], ["x", 50], [0, 50], null, "x", {}]) {
+    const d = decide([withPoint(60, p), coin("ETH", -40)]);
+    assert.deepEqual([d.signal, d.orders], [clean.signal, clean.orders], JSON.stringify(p));
+  }
+  // An exit is not delayed by one.
+  const flip = decide([withPoint(60, [t, "n/a"])], { BTC: -30 }, { BTC: { szi: -0.000375 } });
+  assert.deepEqual(flip.rows[0].actions, ["FLIP-CLOSE", "FLIP-OPEN"]);
+});
+
+test("a coin with a history value out of range is held: no open, flip or close, and other coins carry on", () => {
   const t = now - 300 * MIN;
-  for (const p of [[t, 1e6], [t, -1e6], [t, 100.01], [t, -100.01], [t, "50"], [t], [null, 50], ["x", 50], [0, 50], null, "x", {}, [now + MAX_CLOCK_SKEW_MS + 1, 50]]) {
+  for (const p of [[t, 1e6], [t, -1e6], [t, 100.01], [t, -100.01], [t, Infinity], [now + MAX_CLOCK_SKEW_MS + 1, 50]]) {
     const what = JSON.stringify(p), eth = coin("ETH", -40);
     const flat = decide([withPoint(60, p), eth]);
     assert.deepEqual(flat.signal.held, ["BTC"], what);

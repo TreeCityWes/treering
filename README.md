@@ -27,7 +27,7 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
-| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score or history value, or whose own newest reading is over 10 minutes old, is held, with its stop kept, until its data is good again |
+| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score or a history value out of range, or whose own newest reading is over 10 minutes old, is held, with its stop kept, until its data is good again |
 
 ## Requirements
 
