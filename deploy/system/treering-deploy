@@ -6,17 +6,30 @@ set -eu
 APP=/opt/treering
 REPO="${TREERING_REPO:-https://github.com/TreeCityWes/treering.git}"
 REF="${1:-origin/main}"
+LOG=/var/log/treering-deploy
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 [ -d "$APP/.git" ] || git clone --quiet "$REPO" "$APP"
 cd "$APP"
 prev="$(git rev-parse HEAD)"
 git fetch --quiet origin
-build() { git checkout --quiet --detach "$1" && /usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit --silent; }
-build "$REF"
-if ! /usr/bin/node --test "test/*.test.js" >/tmp/treering-deploy-tests.log 2>&1; then
-  echo "tests failed (see /tmp/treering-deploy-tests.log); going back to $prev, bot not restarted" >&2
-  build "$prev"; exit 1
-fi
+install -d -m 0700 "$LOG"
+# Keep the installed packages aside: going back must work without the npm registry. A copy left behind
+# by a deploy that was killed is the last complete one, so it is kept.
+saved="$APP/.git/node_modules.prev"
+if [ ! -d "$saved" ] && [ -d node_modules ]; then mv node_modules "$saved"; fi
+go_back() {
+  trap - INT TERM HUP
+  echo "$1; going back to $prev, bot not restarted" >&2
+  git checkout --quiet --detach "$prev"
+  if [ -d "$saved" ]; then rm -rf node_modules; mv "$saved" node_modules; fi
+  exit 1
+}
+trap 'go_back "interrupted"' INT TERM HUP
+git checkout --quiet --detach "$REF" || go_back "could not check out $REF"
+/usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit >"$LOG/npm.log" 2>&1 || go_back "npm ci failed (see $LOG/npm.log)"
+/usr/bin/node --test "test/*.test.js" >"$LOG/tests.log" 2>&1 || go_back "tests failed (see $LOG/tests.log)"
+trap - INT TERM HUP
+rm -rf "$saved"
 echo "deployed $(git rev-parse --short HEAD) (was $(git rev-parse --short "$prev"))"
 systemctl is-enabled --quiet treering.service 2>/dev/null || { echo "treering.service is not enabled; not restarting"; exit 0; }
 # Do not restart in the middle of a cycle: if one is due within 20s (or just started), wait it out.
