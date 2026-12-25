@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay } from "../src/orders.js";
+import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay, expectOrders, dropSeen, holdOrders, LOST_MS } from "../src/orders.js";
 import { sendOrders, loadMarkets } from "../src/hl.js";
 import { detectStopFills, syncStops, keepStops, cancelAllStops } from "../src/stops.js";
-import { stopAlerts } from "../src/alerts.js";
+import { stopAlerts, fillAlerts } from "../src/alerts.js";
 import { attempt } from "../src/control.js";
 
 const sleep = async () => {};
@@ -24,6 +24,8 @@ test("a send with no answer is marked unknown; a refusal by the exchange is not"
   assert.deepEqual(lost.map((f) => f.unknown), [true, true]);
   const refused = await sendOrders({ order: async () => { throw Object.assign(new Error("bad key"), { name: "ApiRequestError", response: { status: "err", response: "bad key" } }); } }, orders, false);
   assert.deepEqual(refused.map((f) => [f.error, f.unknown]), [["bad key", undefined], ["bad key", undefined]]);
+  const empty = await sendOrders({ order: async () => ({ status: "ok", response: { type: "default" } }) }, orders, false);
+  assert.deepEqual(empty.map((f) => [f.coin, f.unknown]), [["BTC", true], ["ETH", true]]);
 });
 
 test("settlePositions rides out failed reads and never throws", async () => {
@@ -49,6 +51,28 @@ test("flatten reports what is still open, not sent, or unconfirmed", () => {
   assert.equal(f({ settled: false }).ok, false);
   assert.equal(f({ skip: "no orders needed" }).ok, true);
   assert.equal(f({ positions: { OTHER: { szi: 1 } } }).ok, true); // not a market the bot can trade
+});
+
+test("orders are remembered until the account shows them; an unanswered one only for a while", () => {
+  const x = expectOrders({}, [{ coin: "BTC", tag: "OPEN", filled: 1 }, { coin: "ETH", tag: "OPEN", unknown: true }, { coin: "SOL", tag: "OPEN", error: "no" }], {}, 1000);
+  dropSeen(x, {}, { now: 2000 });
+  assert.deepEqual(Object.keys(x), ["BTC", "ETH"]);
+  dropSeen(x, {}, { now: 1000 + LOST_MS });
+  assert.deepEqual(Object.keys(x), ["BTC"]);
+  expectOrders(x, [{ coin: "BTC", tag: "FLATTEN", unknown: true }], {}, 9000);
+  assert.deepEqual(x.BTC, { szi: 0, filled: true, own: false, closing: false, at: 1000 });
+  dropSeen(x, { BTC: { szi: 1 } });
+  assert.deepEqual(x, {});
+});
+
+test("held back: what opens or increases a position; closing goes on", () => {
+  const o = (coin, tag) => ({ coin, tag, reduceOnly: /CLOSE|REDUCE/.test(tag) }), all = [o("BTC", "FLIP-CLOSE"), o("ETH", "REDUCE"), o("BTC", "FLIP-OPEN"), o("SOL", "OPEN"), o("SOL", "ADD")];
+  const tags = (x) => holdOrders(all, x).orders.map((y) => y.tag);
+  assert.equal(tags({}).length, 5);
+  assert.deepEqual(tags({ reason: "x" }), ["FLIP-CLOSE", "REDUCE"]);
+  // A coin whose last order is not visible yet: a partial reduction waits, for a while.
+  assert.deepEqual(tags({ expecting: { BTC: { at: 0 }, ETH: { at: 0 } }, now: 1000 }), ["FLIP-CLOSE"]);
+  assert.deepEqual(tags({ expecting: { ETH: { at: 0 } }, now: LOST_MS }), ["FLIP-CLOSE", "REDUCE"]);
 });
 
 /** A small account: positions, resting stops, and an exchange that records what it is sent. */
@@ -200,6 +224,26 @@ test("stop alerts: at once after orders, on the second failure otherwise, then o
   assert.deepEqual(stopAlerts(A, { error: "timed out" }, true), []);
   // A position opened this cycle counts, although the cycle began without it.
   assert.match(stopAlerts({}, { positions: {}, held: 1, stops: [{ status: "placing" }] }, true)[0], /Only 0\/1/);
+});
+
+test("stop alerts: a position opened since the last good check is named until a check succeeds", () => {
+  const A = {}, bad = { stopSyncError: "429", fills: [] };
+  stopAlerts(A, bad, true); stopAlerts(A, bad, true); // reported once already
+  assert.deepEqual(stopAlerts(A, bad, true), []);
+  assert.match(stopAlerts(A, { ...bad, fills: [{ coin: "BTC", tag: "OPEN", filled: 1 }, { coin: "ETH", tag: "CLOSE", filled: 1 }] }, true)[0], /after sending orders.*no stop yet: BTC\./);
+  for (const o of [bad, { error: "timed out" }, bad]) assert.match(stopAlerts(A, o, true)[0], /no stop yet: BTC\./);
+  // Named next to a coin that is known to have no stop, too.
+  assert.match(stopAlerts(A, { ...bad, unprotected: [{ coin: "ETH" }] }, true)[0], /NO STOP-LOSS on ETH.*either: BTC\./);
+  const [, seen] = stopAlerts(A, { held: 0, stops: [], unsettled: ["BTC"] }, true);
+  assert.match(seen, /new order on BTC/);
+  assert.match(stopAlerts(A, { error: "timed out" }, true)[0], /no stop yet: BTC\./);
+  stopAlerts(A, { held: 1, stops: [{ status: "resting" }] }, true);
+  assert.deepEqual(stopAlerts(A, { error: "timed out" }, true), []);
+});
+
+test("stop fill alerts: once on the second failure in a row, then one recovery", () => {
+  const A = {}, bad = { stopFillsError: "429" };
+  assert.deepEqual([bad, {}, bad, bad, bad, {}, {}].map((o) => fillAlerts(A, o).length), [0, 0, 0, 1, 0, 1, 0]);
 });
 
 test("requests run at once, but an unfinished one waits; the schedule carries on", () => {

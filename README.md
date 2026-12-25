@@ -26,8 +26,9 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Trailing stop | Arms at +8%, moves to breakeven +0.1%, then trails 8% behind the best price; only tightens |
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
-| Flatten | Closes every position the bot can trade, then pauses. A stop is removed only once its position is seen to be closed; anything still open keeps its stop and you are told |
-| Stop not confirmed | If a stop can't be placed or checked, the bot tries again within the same cycle, then after 15 s, 30 s and so on without sending other orders. While a position has no stop you are told every cycle. It does not close the position for you |
+| Flatten | Closes every position the bot can trade, then pauses. If the account does not show an earlier order yet, the bot pauses at once and keeps the request, for up to 5 minutes, until it does. A stop is removed only once its position is seen to be closed; anything still open keeps its stop and you are told |
+| Stop not confirmed | If a stop can't be placed or checked, the bot tries again within the same cycle, then after 15 s, 30 s and so on without sending other orders. While a position has no stop, or a new one may have none, you are told every cycle. It does not close the position for you |
+| No new positions | Nothing is opened or increased while the stops or their fills can't be checked, a position has no stop, or the account does not show the last order yet (also with "run now"). Closing and reducing carry on. If you closed that last order's position yourself before the account showed it, restart the bot |
 | State not saved | While the bot cannot write its state (a full disk), it sends no new orders but keeps stops up to date |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
 | Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15 |

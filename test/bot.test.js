@@ -82,6 +82,81 @@ describe("the real cycle", { concurrency: 3 }, () => {
     assert.deepEqual([Object.keys(r.pos), opens(r, "BTC"), Object.keys(r.book.blocks), stopped(r)], [["ETH"], 1, ["BTC"], ["ETH"]]);
   });
 
+  const DOWN = { from: 0, to: 1e9, act: "http500" };
+
+  test("stops cannot be checked: nothing is opened until they can, also when that starts with the cycle", async () => {
+    for (const from of [4 * MIN, 9.8 * MIN]) {
+      const r = await run({ until: 22 * MIN, score: [[0, 5], [9 * MIN, 60]], faults: [{ on: "frontendOpenOrders", from, to: 13 * MIN, act: "http500" }] });
+      assert.ok(r.orders.length === 1 && r.orders[0].at > 13 * MIN, JSON.stringify(r.orders));
+      assert.deepEqual([Object.keys(r.pos), stopped(r)], [COINS, COINS]);
+      assert.equal(r.says(/opens nothing new until it can/).length, 1);
+    }
+  });
+
+  test("stops cannot be checked any more after an order: every cycle names the new positions", async () => {
+    const r = await run({ until: 11 * MIN, faults: [{ on: "frontendOpenOrders", from: 200, to: 1e9, act: "http500" }] });
+    const told = r.says(/may have no stop yet: BTC, ETH/);
+    assert.ok(told[0] < 15_000 && told.length >= 5 && told.at(-1) > 5 * MIN, String(told));
+    assert.equal(r.orders.length, 1);
+  });
+
+  test("stops cannot be checked: a flip closes, and opens the other side only later", async () => {
+    const r = await run({ until: 22 * MIN, score: [[0, 60], [4 * MIN, -60]], faults: [{ on: "frontendOpenOrders", from: 2 * MIN, to: 7 * MIN, act: "http500" }] });
+    assert.deepEqual(r.orders.map((s) => s.orders.map((o) => o.reduce)), [[false, false], [true, true], [false, false]]);
+    assert.ok(r.orders[1].at < 6 * MIN && r.orders[2].at > 7 * MIN);
+    assert.deepEqual([r.pos.BTC.szi < 0, stopped(r)], [true, COINS]);
+  });
+
+  test("no stop on one coin: no order for another", async () => {
+    // ETH is refused twice; BTC loses its stop in the second of those cycles.
+    const r = await run({ until: 16 * MIN, px: [[4 * MIN, "BTC", 112]], faults: [{ on: "ORDER", nth: 1, times: 2, act: { reject: "no", coin: "ETH" } }, { on: "PLACE", from: 3 * MIN, to: 1e9, act: "http500" }] });
+    assert.ok(r.says(/NO STOP-LOSS on BTC/).length > 3);
+    assert.deepEqual([r.orders.length, opens(r, "ETH"), Object.keys(r.pos)], [2, 2, ["BTC"]]);
+  });
+
+  test("flatten while the account does not show the last order: waits for it, then closes", async () => {
+    const r = await run({ until: 9 * MIN, lag: 20_000, control: [[8000, { flatten: true }]] });
+    assert.deepEqual([r.pos, r.open, r.orders.length], [{}, [], 2]);
+    assert.ok(r.orders[1].orders.every((o) => o.reduce) && r.orders[1].at < MIN);
+    assert.deepEqual([r.says(/trying again until it does/).length, r.says(/flatten done/).length], [1, 1]);
+    const c = JSON.parse(readFileSync(join(r.dir, "control.json"), "utf8"));
+    assert.deepEqual([c.flatten, c.paused], [false, true]);
+  });
+
+  test("flatten gives up, and says so, when the account never shows the order", async () => {
+    const r = await run({ until: 9 * MIN, lag: 1e9, control: [[8000, { flatten: true }]] });
+    assert.equal(r.says(/flatten not confirmed: .* BTC, ETH; bot paused/).length, 1);
+    assert.equal(r.orders.length, 1);
+  });
+
+  test("run now while the account does not show the last order: nothing is ordered twice", async () => {
+    const r = await run({ until: 9 * MIN, lag: 40_000, control: [[12_000, { runNow: true }]] });
+    assert.deepEqual([r.orders.length, r.pos.BTC.szi, stopped(r), r.most], [1, 1.5, COINS, 1]);
+  });
+
+  test("an order never shown by the account is not repeated by later cycles", async () => {
+    const r = await run({ until: 21 * MIN, lag: 1e9 });
+    assert.equal(r.orders.length, 1);
+    assert.ok(r.says(/does not show the new order on BTC, ETH/).at(-1) > 10 * MIN);
+  });
+
+  test("the short retry delays start again for a new order", async () => {
+    const r = await run({ until: 14 * MIN, lag: 20_000, faults: [{ on: "ORDER", nth: 1, act: "lost" }] });
+    assert.equal(r.orders.length, 1); // the first never arrived
+    assert.ok(r.sent.find((s) => s.on === "PLACE").at - r.orders[0].at < 45_000, JSON.stringify(r.sent));
+  });
+
+  test("stop fills cannot be looked up: flatten and stops carry on, and nothing is opened", async () => {
+    const r = await run({ until: 4 * MIN, control: [[2 * MIN, { flatten: true }]], faults: [{ ...DOWN, on: "userFillsByTime", from: MIN }] });
+    assert.deepEqual([r.pos, r.open], [{}, []]);
+    assert.ok(r.orders[1].at < 2.1 * MIN);
+    // BTC is stopped out unseen while the signal changes; its stop fill is found once that works again.
+    const s = await run({ until: 21 * MIN, px: [[2 * MIN, "BTC", 80], [4 * MIN, "ETH", 109]], faults: [{ ...DOWN, on: "userFillsByTime", from: MIN, to: 12 * MIN }] });
+    assert.deepEqual([opens(s, "BTC"), Object.keys(s.book.blocks), Object.keys(s.pos)], [1, ["BTC"], ["ETH"]]);
+    assert.equal(+s.open[0].triggerPx > 88, true);
+    assert.deepEqual([s.says(/whether a stop-loss has filled/).length, s.says(/fills can be checked again/).length], [1, 1]);
+  });
+
   test("price already past the stop: an alert every cycle, by name, and no closing order", async () => {
     const r = await run({ until: 16 * MIN, px: [[60, "BTC", 100], [900, "BTC", 80]], faults: [{ on: "PLACE", nth: 1, act: "http500" }] });
     const at = r.says(/NO STOP-LOSS on BTC\. BTC: the price is already past/);

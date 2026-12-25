@@ -2,8 +2,9 @@
 // clock, all in this process. Every real network call ends the process. Time is virtual, so waits and
 // whole cycles pass at once. The scenario comes from FAKE_DIR/scenario.json:
 //   until: virtual ms to run (the loop is then asked to stop); px: [[ms, coin, price], ...];
-//   score: signal score of every coin; disk: [from, to] ms in which the data directory is full;
-//   lag: ms by which the account view trails; faults: [{ on, nth, times, act }].
+//   score: signal score of every coin, or [[ms, score], ...]; control: [[ms, patch of control.json], ...]; disk: [from, to] ms in which the data directory is full;
+//   lag: ms by which the account view trails; faults: [{ on, nth, times, act }]
+//   or [{ on, from, to, act }] in ms.
 // `on` is an info request type, or ORDER, PLACE (stops), CANCEL, SIGNAL. `nth` counts from 1. `act`:
 //   lost (never arrives), unanswered (arrives, no reply), http500, crash (arrives, bot dies), or
 //   { reject: message, coin }.
@@ -55,9 +56,11 @@ globalThis.setTimeout = (f, ms = 0, ...a) => {
 };
 globalThis.clearTimeout = (h) => { if (h) h.dead = true; };
 AbortSignal.timeout = (ms) => { const c = new AbortController(); setTimeout(() => c.abort(new DOMException("timed out", "TimeoutError")), ms); return c.signal; };
+for (const [t, patch] of scenario.control ?? []) if (START + t >= w.now) setTimeout(() => { const p = join(DIR, "control.json"); realFs.writeFileSync(p, JSON.stringify({ ...JSON.parse(realFs.readFileSync(p, "utf8")), ...patch })); }, START + t - w.now);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── market ──
+const score = () => (Array.isArray(scenario.score) ? scenario.score.filter(([t]) => w.now - START >= t).at(-1)?.[1] : scenario.score) ?? 60;
 const price = (coin) => (scenario.px ?? []).filter(([t, c]) => c === coin && w.now - START >= t).at(-1)?.[2] ?? 100;
 const upnl = () => Object.entries(w.pos).reduce((n, [c, p]) => n + p.szi * (price(c) - p.entry), 0);
 function fill(coin, d, px, oid) {
@@ -116,13 +119,13 @@ globalThis.fetch = async (url, { body, signal } = {}) => {
   if (u.startsWith("https://api.telegram.org/")) { w.telegram.push([at(), q.text]); return reply({ ok: true }); }
   const on = u === "https://api.hyperliquid.xyz/info" ? q.type : u === "https://api.hyperliquid.xyz/exchange" ? (q.action.type === "cancel" ? "CANCEL" : q.action.orders[0].t.trigger ? "PLACE" : "ORDER") : u.includes("/api/daytraders") ? "SIGNAL" : block(u)();
   const n = seen[on] = (seen[on] ?? 0) + 1;
-  const act = (scenario.faults ?? []).find((f) => f.on === on && n >= f.nth && n < f.nth + (f.times ?? 1))?.act;
+  const act = (scenario.faults ?? []).find((f) => f.on === on && (f.from === undefined ? n >= f.nth && n < f.nth + (f.times ?? 1) : at() >= f.from && at() < f.to))?.act;
   const noAnswer = () => new Promise((_, no) => signal?.addEventListener("abort", () => no(signal.reason)));
   await sleep(50);
   trigger();
   if (act === "lost") return noAnswer();
   if (act === "http500") return reply("busy", 500);
-  if (on === "SIGNAL") return reply({ now: w.now, coins: COINS.map((coin) => ({ coin, score: scenario.score ?? 60, history: [[w.now - 60_000, scenario.score ?? 60]] })) });
+  if (on === "SIGNAL") return reply({ now: w.now, coins: COINS.map((coin) => ({ coin, score: score(), history: [[w.now - 60_000, score()]] })) });
   if (!q.action) return reply(info[on](q));
   if (on !== "CANCEL") w.sent.push({ at: at(), on, orders: q.action.orders.map((o) => ({ coin: COINS[o.a], buy: o.b, reduce: o.r })) });
   const response = exchange(q.action, act?.reject && act);

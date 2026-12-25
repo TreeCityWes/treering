@@ -63,6 +63,12 @@ export function stopOrder(m, side, size, stopPx, sc) {
 
 const isOurStop = (o) => o.isTrigger && o.reduceOnly && /Stop/.test(o.orderType ?? "");
 
+/** The stops resting on the exchange. Throws when they cannot be read. */
+export async function openStops({ info, owner, markets }) {
+  const dexes = [...new Set(Object.values(markets).map((m) => m.dex))];
+  return (await Promise.all(dexes.map((dex) => info.frontendOpenOrders(dex ? { user: owner, dex } : { user: owner })))).flat().filter(isOurStop);
+}
+
 // A stop can fill while a cycle is running, after the positions were read. Fills are therefore looked
 // up from a little before the last check, and the earlier order ids of a coin are kept in book.past
 // for one more check when its stop is replaced or its position is gone. Fills are matched by order id,
@@ -139,8 +145,7 @@ export async function detectStopFills({ info, owner, book, positions, signal, sc
 export async function syncStops({ info, exchange, owner, markets, book, positions, mids, sc, send, builder, save = () => {}, placed = {} }) {
   const events = [], rows = [];
   let failed = false, unknown = false;
-  const dexes = [...new Set(Object.values(markets).map((m) => m.dex))];
-  const open = (await Promise.all(dexes.map((dex) => info.frontendOpenOrders(dex ? { user: owner, dex } : { user: owner })))).flat().filter(isOurStop);
+  const open = await openStops({ info, owner, markets });
   const cancels = [], places = [];
 
   for (const [coin, p] of Object.entries(positions)) {
@@ -229,8 +234,7 @@ export const unprotected = (rows, mids) => (rows ?? []).filter((r) => r.status =
 
 /** Cancel the stops we manage, except on the coins in `keep`. For a flatten when stop upkeep is off. */
 export async function cancelAllStops({ info, exchange, owner, markets, keep = [] }) {
-  const dexes = [...new Set(Object.values(markets).map((m) => m.dex))];
-  const open = (await Promise.all(dexes.map((dex) => info.frontendOpenOrders(dex ? { user: owner, dex } : { user: owner })))).flat().filter(isOurStop).filter((o) => markets[o.coin] && !keep.includes(o.coin));
+  const open = (await openStops({ info, owner, markets })).filter((o) => markets[o.coin] && !keep.includes(o.coin));
   if (open.length) await exchange.cancel({ cancels: open.map((o) => ({ a: markets[o.coin].asset, o: o.oid })) });
   return open.length;
 }

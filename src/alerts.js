@@ -47,32 +47,49 @@ export const saveAlertState = (s) => writeJson(ALERT_STATE, s);
 /**
  * Alerts about missing stops. A position whose stop could not be placed is reported every cycle while it
  * lasts; the rest on changes only. When the stops could not be checked at all, it says so at once if
- * this cycle sent orders, otherwise on the second failure in a row. Mutates A.
+ * this cycle sent orders, otherwise on the second failure in a row, and then every cycle for as long as a
+ * position opened since the last good check may be without a stop (A.unconfirmed). Mutates A.
  */
 export function stopAlerts(A, out, enabled) {
   const bare = out.unprotected ?? [], failed = out.error ?? out.stopSyncError;
-  if (!bare.length && A.bare && failed) return [`🛑 NO STOP-LOSS on ${A.bare} at the last check, and this check failed (${failed}). The bot keeps trying. Please check it.`];
+  const opened = (out.fills ?? []).filter((f) => f.coin && (f.filled > 0 || f.unknown) && !/CLOSE|REDUCE|FLATTEN/.test(f.tag)).map((f) => f.coin);
+  const unsure = failed ? [...new Set([...(A.unconfirmed ?? []), ...opened])] : out.unsettled ?? [];
+  if (unsure.length) A.unconfirmed = unsure; else delete A.unconfirmed;
+  const also = (named) => { const rest = unsure.filter((c) => !named.includes(c)); return rest.length ? ` A new position may have no stop either: ${rest.join(", ")}.` : ""; };
+  if (!bare.length && A.bare && failed) return [`🛑 NO STOP-LOSS on ${A.bare} at the last check, and this check failed (${failed}).${also(A.bare.split(", "))} The bot keeps trying. Please check it.`];
   delete A.bare;
-  if (out.error) return [];
+  if (out.error && !unsure.length) return [];
   if (bare.length) {
     A.stopsMissing = true; A.bare = bare.map((b) => b.coin).join(", ");
-    return [`🛑 NO STOP-LOSS on ${bare.map((b) => b.coin).join(", ")}. ${bare.map((b) => `${b.coin}: ${b.past ? "the price is already past the stop level" : "could not be placed"}${b.error ? ` (${b.error})` : ""}`).join("; ")}. The bot keeps trying and does not close the position itself. Please check it.`];
+    return [`🛑 NO STOP-LOSS on ${bare.map((b) => b.coin).join(", ")}. ${bare.map((b) => `${b.coin}: ${b.past ? "the price is already past the stop level" : "could not be placed"}${b.error ? ` (${b.error})` : ""}`).join("; ")}.${also(bare.map((b) => b.coin))} The bot keeps trying and does not close the position itself. Please check it.`];
   }
-  if (out.stopSyncError) {
+  if (failed) {
     A.stopSyncFails = (A.stopSyncFails ?? 0) + 1;
-    if (A.stopSyncAlerted || !(out.fills?.length || A.stopSyncFails >= 2)) return [];
+    if (!out.fills?.length && !unsure.length && (A.stopSyncAlerted || A.stopSyncFails < 2)) return [];
     A.stopSyncAlerted = true;
-    return [`⚠️ Could not check the stop-losses (${out.stopSyncError})${out.fills?.length ? " after sending orders. A new position may have no stop yet" : ""}. The bot tries again next cycle.`];
+    return [`${unsure.length ? "🛑" : "⚠️"} Could not check the stop-losses (${failed})${out.fills?.length ? " after sending orders" : ""}.${unsure.length ? ` A new position may have no stop yet: ${unsure.join(", ")}.` : ""} The bot keeps trying and opens nothing new until it can. ${unsure.length ? "Please check it." : ""}`.trim()];
   }
   const msgs = A.stopSyncAlerted ? ["✅ Stop-losses can be checked again"] : [];
   delete A.stopSyncFails; delete A.stopSyncAlerted;
   const held = out.held ?? Object.values(out.positions ?? {}).filter((p) => Math.abs(p.szi) > 0).length;
   const resting = (out.stops ?? []).filter((x) => x.status === "resting").length;
   const missing = held > 0 && enabled && resting < held;
-  if (out.unsettled?.length) msgs.push(`⚠️ The account does not show the new order on ${out.unsettled.join(", ")} yet, so its stop-loss may be missing or the wrong size. The bot checks again shortly.`);
+  if (out.unsettled?.length && !out.flattenRepeat) msgs.push(`⚠️ The account does not show the new order on ${out.unsettled.join(", ")} yet, so its stop-loss may be missing or the wrong size. The bot checks again shortly.`);
   if (missing && !A.stopsMissing) { A.stopsMissing = true; msgs.push(`⚠️ Only ${resting}/${held} positions have a stop-loss resting on the exchange`); }
   else if (!missing && A.stopsMissing) { A.stopsMissing = false; msgs.push(`✅ All ${held} positions have resting stops again`); }
   return msgs;
+}
+
+/** Stop fills that could not be looked up: reported on the second failure in a row, then once when it works. */
+export function fillAlerts(A, out) {
+  if (out.error) return [];
+  if (out.stopFillsError) {
+    A.fillFails = (A.fillFails ?? 0) + 1;
+    return A.fillFails === 2 ? [`⚠️ Could not check whether a stop-loss has filled (${out.stopFillsError}). The bot opens nothing new until it can; closing orders and stop-losses carry on.`] : [];
+  }
+  const told = A.fillFails >= 2;
+  delete A.fillFails;
+  return told ? ["✅ Stop-loss fills can be checked again"] : [];
 }
 
 /**

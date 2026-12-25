@@ -36,11 +36,60 @@ export async function settlePositions({ read, before, fills, tries = 6, delayMs 
   return { positions, settled, read: seen };
 }
 
+/** After this long an order that got no answer, and that the account does not show, counts as lost. */
+export const LOST_MS = 300_000;
+
+/**
+ * Remember the orders whose effect the account has to show before the bot can rely on its view.
+ * `expecting`: coin -> { szi: size before, filled, own: only flatten orders, closing: a flatten filled, at }.
+ * An entry that is still there keeps its size and time. Mutates and returns `expecting`.
+ */
+export function expectOrders(expecting, fills, before, now) {
+  for (const f of fills) {
+    if (!(f.filled > 0 || f.unknown)) continue;
+    const x = expecting[f.coin] ??= { szi: before[f.coin]?.szi ?? 0, filled: false, own: true, closing: false, at: now }, flatten = f.tag === "FLATTEN";
+    if (f.filled > 0) x.filled = true;
+    if (!flatten) x.own = false; else if (f.filled > 0) x.closing = true;
+  }
+  return expecting;
+}
+
+/**
+ * Forget what the account shows by now. An unanswered order is dropped after LOST_MS, a filled one only
+ * once it is seen, except with `forget` (stop upkeep off), where nothing depends on it for longer.
+ */
+export function dropSeen(expecting, positions, { blocks = {}, now = 0, forget = false } = {}) {
+  for (const [coin, x] of Object.entries(expecting))
+    if (blocks[coin] || (positions[coin]?.szi ?? 0) !== x.szi || (now - x.at >= LOST_MS && (forget || !x.filled))) delete expecting[coin];
+}
+
+/**
+ * What may be sent now. Orders that open or increase a position are held while `reason` says why the stops
+ * cannot be relied on, or while the account does not show an earlier order. Closes always go: being
+ * reduce-only they are harmless when sent twice. A partial reduction waits up to LOST_MS for the
+ * coin's earlier order to show, or it could be done twice.
+ */
+export function holdOrders(orders, { reason = null, expecting = {}, now = 0 } = {}) {
+  const late = Object.keys(expecting), why = reason ?? (late.length ? `the account does not show the last order on ${late.join(", ")} yet` : null);
+  const ok = (o) => { const x = expecting[o.coin]; return o.reduceOnly ? !x || o.tag !== "REDUCE" || now - x.at >= LOST_MS : !why; };
+  return { orders: orders.filter(ok), held: orders.filter((o) => !ok(o)), why };
+}
+
 export const heldCoins = (positions, markets) => Object.keys(positions ?? {}).filter((c) => (!markets || markets[c]) && Math.abs(positions[c].szi) > 0);
 
-/** What a flatten achieved. `positions` is the reading taken after the closing orders. */
-export function flattenResult({ skip, positions, markets, settled }) {
-  if (skip === "no orders needed") return { ok: true, msg: "flatten: no open positions to close; bot paused" };
+/**
+ * What a flatten achieved. `positions` is the reading taken after the closing orders. With `waiting` the
+ * request stays: an order from before it, or one of its own that filled, is not in the account view yet,
+ * so there may be more to close. After LOST_MS it is given up and reported.
+ */
+export function flattenResult({ skip, positions, markets, settled, expecting = {}, now = 0, repeat = false }) {
+  const late = Object.entries(expecting).filter(([, x]) => x.filled || !x.own);
+  if (late.length && (!skip || skip === "no orders needed")) {
+    const coins = late.map(([c]) => c).join(", ");
+    if (late.some(([, x]) => now - x.at < LOST_MS)) return { ok: false, waiting: true, msg: `flatten: the account does not show the last order on ${coins} yet; bot paused, trying again until it does` };
+    return { ok: false, msg: `flatten not confirmed: the account still does not show the last order on ${coins}; bot paused. Check the account, then request flatten again` };
+  }
+  if (skip === "no orders needed") return { ok: true, msg: repeat ? "flatten done; bot paused" : "flatten: no open positions to close; bot paused" };
   if (skip) return { ok: false, msg: `flatten requested but not sent: ${skip}. Positions are unchanged; bot paused` };
   const open = heldCoins(positions, markets);
   if (open.length) return { ok: false, open, msg: `flatten incomplete: ${open.join(", ")} still open; bot paused. Check, then request flatten again` };
