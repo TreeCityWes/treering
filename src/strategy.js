@@ -8,18 +8,56 @@ export function findScore(signal, coin) {
   return entry ? { score: entry.score ?? null, label: entry.label } : { score: null };
 }
 
+/** Is this coin's reading unusable (see parseSignal)? Then its position and re-entry block stay as they are. */
+export const isHeld = (signal, coin) => !!signal?.held?.some((c) => c === coin || c === coin.split(":").at(-1));
+
+/**
+ * Mark coins whose own newest reading is older than maxAgeSec as held, even when other coins are
+ * current. A coin without history times cannot be checked here; see holdNoHistory.
+ */
+export function holdStale(signal, maxAgeSec, now = Date.now()) {
+  if (!signal) return signal;
+  const old = signal.coins.filter((c) => c.ts && (now - c.ts) / 1000 > maxAgeSec).map((c) => c.coin);
+  return old.length ? { ...signal, coins: signal.coins.filter((c) => !old.includes(c.coin)), held: [...(signal.held ?? []), ...old] } : signal;
+}
+
+/** A coin's points in the last `hours` before the signal's time. */
+const windowPoints = (signal, c, hours) => { const to = signal.timestamp ?? Date.now(), from = to - hours * 3600e3; return (c.points ?? []).filter(([t]) => t >= from && t <= to); };
+
+/**
+ * Mark coins with nothing to average over the last `hours` as held: an empty or unusable history, or
+ * no history at all, also when that is true of every coin. One reading in the window is enough. With
+ * hours = 0 the raw score is what is traded on, so only a coin without history times next to coins
+ * that have them is held: nothing says how old its score is.
+ */
+export function holdNoHistory(signal, hours) {
+  if (!signal) return signal;
+  const none = signal.coins.filter((c) => (hours > 0 ? !windowPoints(signal, c, hours).length : !c.ts && signal.timestampFrom === "history")).map((c) => c.coin);
+  return none.length ? { ...signal, coins: signal.coins.filter((c) => !none.includes(c.coin)), held: [...(signal.held ?? []), ...none] } : signal;
+}
+
+/**
+ * Last valid score per coin (as traded on, so averaged), and a signal that uses it for held coins. A
+ * stop that fills while a coin is held is then recorded against its real score, not a placeholder.
+ */
+export const lastScores = (prev, signal) => ({ ...prev, ...Object.fromEntries((signal?.coins ?? []).map((c) => [c.coin, c.score ?? null])) });
+export function withLastScores(signal, held, last = {}) {
+  const extra = (held ?? []).map((coin) => ({ coin, score: last[coin] ?? last[coin.split(":").at(-1)] ?? null })).filter((c) => c.score !== null);
+  return extra.length ? { ...signal, coins: [...signal.coins.filter((c) => !extra.some((x) => x.coin === c.coin)), ...extra] } : signal;
+}
+
 /**
  * The signal with each coin's score replaced by its average over the last `hours` (from the
  * ~24h of 3-minute points the API returns), rounded to 0.1. The reading's own score is kept as
- * rawScore. A coin with no current score, or no points in the window, keeps its raw score.
+ * rawScore. A coin with no current score, or no points in the window, keeps its raw score here; the
+ * bot holds the latter first (holdNoHistory).
  * hours <= 0 returns the signal unchanged.
  */
 export function smoothSignal(signal, hours) {
   if (!(hours > 0) || !signal) return signal;
-  const to = signal.timestamp ?? Date.now(), from = to - hours * 3600e3;
   return { ...signal, smoothHours: hours, coins: signal.coins.map((c) => {
     if (c.score == null) return c;
-    const pts = (c.points ?? []).filter(([t]) => t >= from && t <= to);
+    const pts = windowPoints(signal, c, hours);
     if (!pts.length) return { ...c, rawScore: c.score };
     return { ...c, rawScore: c.score, score: Math.round((pts.reduce((n, [, s]) => n + s, 0) / pts.length) * 10) / 10 };
   }) };
@@ -39,7 +77,9 @@ export function smoothSignal(signal, hours) {
 export function targetRows({ equity, cfg, signal, current, killed = false }) {
   const perCoin = cfg.markets.length ? (equity * cfg.leverage) / cfg.markets.length : 0;
   return cfg.markets.map((coin) => {
-    const { score, label } = findScore(signal, coin);
+    const { score: s, label } = findScore(signal, coin);
+    // Scores run from -100 to 100. Anything else, or a coin marked held, is unknown: keep the position.
+    const score = !isHeld(signal, coin) && Math.abs(s) <= 100 ? s : null;
     const cur = current[coin] ?? 0;
     const weakFlip = !killed && score !== null && Math.abs(score) >= DEADBAND && cur !== 0
       && Math.sign(score) !== Math.sign(cur) && Math.abs(score) < (cfg.flipMinScore ?? 0);

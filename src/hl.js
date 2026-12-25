@@ -36,35 +36,80 @@ export async function loadMarkets(info, coins) {
   return out;
 }
 
+// Clock difference allowed between the feed and this machine before a reading counts as future-dated.
+export const MAX_CLOCK_SKEW_MS = 120_000;
+// Once a feed clock was refused, it has to come back within this before it is accepted again, so that a
+// difference close to the limit does not switch trading on and off.
+export const CLOCK_OK_MS = 30_000;
+const validScore = (s) => Number.isFinite(s) && Math.abs(s) <= 100;
+// A history entry is [time, score], with null for "no reading then". One that isn't is skipped; one with a number out of range
+// makes the coin unusable, because the number may be wrong in more places than that one.
+const isPoint = (h) => Array.isArray(h) && Number.isFinite(h[0]) && h[0] > 0 && (h[1] === null || typeof h[1] === "number");
+const inRange = (h, now) => h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null || validScore(h[1]));
+
 /**
  * Shape the signal payload. `timestamp` is when the scores were last computed: the newest point in
  * the per-coin history, which the API appends about every 3 minutes. The payload's `now` is only
  * the server clock at request time, so it would look fresh even if the feed had frozen; it is the
  * fallback (`timestampFrom: "server"`) when the payload carries no history.
+ *
+ * The score and every history point are checked, because decisions use the average of the history.
+ * A coin with an invalid score, or a history value out of range, is left out and listed in `held`: its
+ * position is held and its re-entry block stays, since nothing is known about it. History entries of the
+ * wrong shape are skipped. A payload with no usable coin or no usable time throws, which the bot treats
+ * as "signal unavailable".
+ *
+ * A server clock (`now`) more than maxSkew ahead of this machine's also throws, with `clock: true` on
+ * the error. It is judged on that clock because the newest history point is anything from 0 to 3 minutes
+ * old, and would be inside the limit in one cycle and outside it in the next.
  */
-export function parseSignal(data) {
-  if (!Array.isArray(data?.coins)) throw new Error("Signal API returned no coins");
-  let dataTs = 0;
+export function parseSignal(data, now = Date.now(), maxSkew = MAX_CLOCK_SKEW_MS) {
+  if (!Array.isArray(data?.coins) || !data.coins.length) throw new Error("Signal API returned no coins");
+  const clock = data.ts ?? data.timestamp ?? data.now, server = Number.isFinite(data.now) ? data.now : clock;
+  const clockError = (ms) => Object.assign(new Error(`the feed's clock is ${Math.round(ms / 60_000)} min ahead of this server's; check the server's time`), { clock: true });
+  if (Number.isFinite(server) && server - now > maxSkew) throw clockError(server - now);
+  let dataTs = 0, ahead = 0;
+  const held = [], points = (c) => (Array.isArray(c.history) ? c.history.filter(isPoint) : []);
   const coins = data.coins
-    .filter((c) => c && typeof c.coin === "string" && (c.score === null || (Number.isFinite(c.score) && Math.abs(c.score) <= 100)))
+    .filter((c) => {
+      if (!c || typeof c.coin !== "string") return false;
+      const ok = (c.score === null || validScore(c.score)) && points(c).every((h) => inRange(h, now));
+      if (!ok) held.push(c.coin);
+      return ok;
+    })
     .map((c) => {
-      const hist = Array.isArray(c.history) ? c.history.filter((h) => Array.isArray(h)) : [];
-      for (const h of hist) if (Number.isFinite(h[0]) && h[0] > dataTs) dataTs = h[0];
+      const hist = points(c);
+      const ts = hist.reduce((n, h) => Math.max(n, h[0]), 0);
+      if (ts > dataTs) dataTs = ts;
       return { coin: c.coin, score: c.score, label: c.label, tradersLong: c.tradersLong, tradersShort: c.tradersShort,
         posScore: c.posScore, flowScore: c.flowScore, pctLong: c.pctLong, net: c.net, flow1h: c.flow1h, flow24h: c.flow24h, vol24h: c.vol24h, dominantShare: c.dominant?.share,
+        ...(ts ? { ts } : {}), // newest history time of this coin
         history: hist.map((h) => h[1]).filter(Number.isFinite),
         // [timestamp, score] pairs over the last ~24h, for smoothing (see smoothSignal).
         points: hist.filter((h) => Number.isFinite(h[0]) && Number.isFinite(h[1])) };
     });
-  const now = data.ts ?? data.timestamp ?? data.now;
-  const serverNow = typeof now === "number" ? now : null;
-  return { coins, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
+  // Nothing usable because of the time alone: most likely one of the two clocks is wrong.
+  for (const t of [clock, ...data.coins.flatMap((c) => (c ? points(c).map((h) => h[0]) : []))]) if (Number.isFinite(t)) ahead = Math.max(ahead, t - now);
+  const clockWrong = () => { if (ahead > MAX_CLOCK_SKEW_MS) throw clockError(ahead); };
+  if (!coins.length) { clockWrong(); throw new Error("Signal API returned no usable coins"); }
+  const serverNow = Number.isFinite(clock) && clock > 0 && clock <= now + MAX_CLOCK_SKEW_MS ? clock : null;
+  if (!dataTs && !serverNow) { clockWrong(); throw new Error("Signal API returned no usable timestamp"); }
+  return { coins, held, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
 }
 
+let clockRefused = false; // the last reading was refused because of its clock
 export async function fetchSignal() {
   const res = await fetch(SIGNAL_URL, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
   if (!res.ok) throw new Error(`Signal API HTTP ${res.status}`);
-  return parseSignal(await res.json());
+  const data = await res.json();
+  try {
+    const signal = parseSignal(data, Date.now(), clockRefused ? CLOCK_OK_MS : MAX_CLOCK_SKEW_MS);
+    clockRefused = false;
+    return signal;
+  } catch (e) {
+    if (e.clock) clockRefused = true;
+    throw e;
+  }
 }
 
 /** Everything a cycle needs about the owner account, read with public info calls. */
