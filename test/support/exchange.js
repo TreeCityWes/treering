@@ -2,6 +2,7 @@
 // clock, all in this process. Every real network call ends the process. Time is virtual, so waits and
 // whole cycles pass at once. The scenario comes from FAKE_DIR/scenario.json:
 //   until: virtual ms to run (the loop is then asked to stop); px: [[ms, coin, price], ...];
+//   hand: [[ms, coin, size], ...], trades by the account's owner (size 0 closes the position);
 //   score: signal score of every coin, or [[ms, score], ...]; control: [[ms, patch of control.json], ...]; disk: [from, to] ms in which the data directory is full;
 //   lag: ms by which the account view trails; faults: [{ on, nth, times, act }]
 //   or [{ on, from, to, act }] in ms.
@@ -68,10 +69,15 @@ function fill(coin, d, px, oid) {
   const pnl = closing ? -d * (px - p.entry) : 0;
   w.cash += pnl;
   if (szi) w.pos[coin] = { szi, entry: closing ? p.entry : px }; else delete w.pos[coin];
-  w.fills.push({ coin, oid, tid: w.fills.length + 1, time: w.now, px: String(px), sz: String(Math.abs(d)), closedPnl: String(pnl), fee: "0", builderFee: "0", dir: `${closing ? "Close" : "Open"} ${(closing ? p.szi : d) > 0 ? "Long" : "Short"}` });
+  w.fills.push({ coin, oid, tid: w.fills.length + 1, time: w.now, px: String(px), sz: String(Math.abs(d)), side: d > 0 ? "B" : "A", closedPnl: String(pnl), fee: "0", builderFee: "0", dir: `${closing ? "Close" : "Open"} ${(closing ? p.szi : d) > 0 ? "Long" : "Short"}` });
   w.views.push({ t: w.now, pos: structuredClone(w.pos) });
 }
 function trigger() {
+  for (const [t, coin, sz] of (scenario.hand ?? []).slice(w.hands ?? 0)) if (w.now - START >= t) {
+    w.hands = (w.hands ?? 0) + 1;
+    fill(coin, sz || -w.pos[coin].szi, price(coin), ++w.oid);
+    if (!sz) w.open = w.open.filter((o) => o.coin !== coin);
+  }
   for (const o of [...w.open]) {
     if (!(o.side === "A" ? price(o.coin) <= +o.triggerPx : price(o.coin) >= +o.triggerPx)) continue;
     w.open = w.open.filter((x) => x !== o);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay, expectOrders, dropSeen, holdOrders, LOST_MS } from "../src/orders.js";
+import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay, expectOrders, dropSeen, dropUndone, holdOrders, overdue, recentOrders, flattenStale, LOST_MS } from "../src/orders.js";
 import { sendOrders, loadMarkets } from "../src/hl.js";
 import { detectStopFills, syncStops, keepStops, cancelAllStops } from "../src/stops.js";
 import { stopAlerts, fillAlerts } from "../src/alerts.js";
@@ -63,6 +63,23 @@ test("orders are remembered until the account shows them; an unanswered one only
   assert.deepEqual(x.BTC, { szi: 0, filled: true, own: false, closing: false, at: 1000 });
   dropSeen(x, { BTC: { szi: 1 } });
   assert.deepEqual(x, {});
+});
+
+test("a filled order the account never showed is forgotten only when later fills undid it", () => {
+  const x = () => expectOrders({}, [{ coin: "BTC", tag: "OPEN", filled: 1.5, oid: 7 }], {}, 0), left = (fills, now = LOST_MS) => { const e = x(); dropUndone(e, fills, now); return Object.keys(e); };
+  const open = { coin: "BTC", oid: 7, side: "B", sz: "1.5", time: 100 }, close = [{ coin: "BTC", oid: 8, side: "A", sz: "1", time: 200 }, { coin: "BTC", oid: 9, side: "A", sz: "0.5", time: 300 }];
+  assert.deepEqual(left([open, ...close]), []);
+  assert.deepEqual(left([open, ...close], LOST_MS - 1), ["BTC"]);
+  // Not all of it, not without the order itself, not by another coin, and nothing from before it counts.
+  for (const fills of [[], [open], [open, close[0]], close, [open, { ...close[0], coin: "ETH", sz: "1.5" }], [{ ...close[0], sz: "1.5", time: 50 }, open]]) assert.deepEqual(left(fills), ["BTC"]);
+  assert.deepEqual([overdue(x(), LOST_MS - 1), overdue(x(), LOST_MS)], [[], ["BTC"]]);
+});
+
+test("a request or a noted order is only good for five minutes", () => {
+  const stale = (flattenAt, flatten = true) => flattenStale({ flatten, flattenAt }, 1e9);
+  assert.deepEqual([stale(1e9), stale(1e9 - LOST_MS + 1), stale(1e9 - LOST_MS), stale(1e9 + LOST_MS), stale(null), stale(undefined), stale("x"), stale(null, false)], [false, false, true, true, true, true, true, false]);
+  assert.deepEqual(Object.keys(recentOrders({ BTC: { at: 1e9 - 1 }, ETH: { at: 1e9 - LOST_MS }, SOL: null, HYPE: {} }, 1e9)), ["BTC"]);
+  assert.deepEqual(recentOrders(undefined, 1e9), {});
 });
 
 test("held back: what opens or increases a position; closing goes on", () => {

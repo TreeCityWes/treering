@@ -13,8 +13,8 @@ const KEY = `0x${"7a".repeat(32)}`, MIN = 60_000, COINS = ["BTC", "ETH"]; // a m
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-/** Run the bot for scenario.until ms of virtual time. Pass the last result as `prev` to restart on it. */
-async function run(scenario, prev) {
+/** Run the bot for scenario.until ms of virtual time. Pass the last result as `prev` to restart on it, `down` ms later. */
+async function run(scenario, prev, down = 0) {
   const dir = prev?.dir ?? mkdtempSync(join(tmpdir(), "treering-test-"));
   if (!prev) dirs.push(dir);
   const at = (n) => join(dir, n), json = (n) => JSON.parse(readFileSync(at(n), "utf8"));
@@ -25,6 +25,7 @@ async function run(scenario, prev) {
   const env = Object.fromEntries(["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
   Object.assign(env, { FAKE_DIR: dir, FAKE_AGENT: privateKeyToAccount(KEY).address, TREERING_DATA_DIR: dir, TREERING_CONFIG_FILE: at("config.json"), TREERING_ENV_FILE: at("none"), TREERING_ALERTS_FILE: at("none"),
     X1_ACCOUNT_ADDRESS: `0x${"22".repeat(20)}`, X1_AGENT_PRIVATE_KEY: KEY, X1_NETWORK: "mainnet", TELEGRAM_BOT_TOKEN: "test", TELEGRAM_CHAT_ID: "test" });
+  if (down) { const w = json("world.json"); w.now += down; writeFileSync(at("world.json"), JSON.stringify(w)); }
   let log = "";
   const child = spawn(process.execPath, ["--import", FAKE, BOT], { env, cwd: dir, timeout: 60_000 });
   child.stdout.on("data", (d) => { log += d; }); child.stderr.on("data", (d) => { log += d; });
@@ -127,6 +128,50 @@ describe("the real cycle", { concurrency: 3 }, () => {
     const r = await run({ until: 9 * MIN, lag: 1e9, control: [[8000, { flatten: true }]] });
     assert.equal(r.says(/flatten not confirmed: .* BTC, ETH; bot paused/).length, 1);
     assert.equal(r.orders.length, 1);
+  });
+
+  test("a waiting flatten keeps its age over a restart: carried out while recent, dropped when old", async () => {
+    const wait = { until: 3 * MIN, control: [[70_000, { flatten: true }]], faults: [{ on: "ORDER", nth: 1, act: "lost" }] }, hand = [[3.5 * MIN, "SOL", 2]];
+    const ctl = (r) => { const c = JSON.parse(readFileSync(join(r.dir, "control.json"), "utf8")); return [c.flatten, c.flattenAt, c.paused]; };
+    const a = await run(wait);
+    assert.equal(ctl(a)[0], true);
+    const old = await run({ until: 8 * MIN, hand }, a, 240 * MIN);
+    assert.deepEqual([old.pos.SOL.szi, stopped(old), old.says(/flatten request dropped.*2026-11-10 06:01 UTC/).length, old.says(/flatten done/), ctl(old)], [2, ["SOL"], 1, [], [false, null, true]]);
+    const recent = await run({ until: 8 * MIN }, await run(wait), MIN);
+    assert.deepEqual([recent.pos, recent.says(/flatten done/).length, recent.says(/dropped/), ctl(recent)], [{}, 1, [], [false, null, true]]);
+  });
+
+  test("a flatten that keeps failing is dropped after five minutes, and says so once", async () => {
+    const r = await run({ until: 16 * MIN, control: [[2 * MIN, { flatten: true }]], faults: [{ on: "clearinghouseState", from: MIN, to: 9 * MIN, act: "http500" }] });
+    const at = r.says(/flatten request dropped/);
+    assert.ok(at.length === 1 && at[0] > 7 * MIN && at[0] < 7.5 * MIN, String(at));
+    assert.deepEqual([Object.keys(r.pos), stopped(r), r.orders.length], [COINS, COINS, 1]);
+  });
+
+  test("restarted, or dead and restarted, before the account shows an order: it is not sent again", async () => {
+    const lag = 60_000;
+    for (const [first, down] of [[{ until: 3000 }, 15_000], [{ until: MIN, crash: true, faults: [{ on: "ORDER", nth: 1, act: "crash" }] }, 5000]]) {
+      const r = await run({ until: 12 * MIN, lag }, await run({ ...first, lag }), down);
+      assert.deepEqual([r.orders.length, r.pos.BTC.szi, stopped(r), r.most], [1, 1.5, COINS, 1]);
+      assert.ok(r.sent.find((s) => s.on === "PLACE").at < 2 * MIN);
+    }
+  });
+
+  test("a flatten waiting for an order, then a restart: done only once the positions are closed", async () => {
+    const lag = 60_000, r = await run({ until: 9 * MIN, lag }, await run({ until: 12_000, lag, control: [[3000, { flatten: true }]] }), 15_000);
+    assert.deepEqual([r.pos, r.open, r.says(/flatten done/).length], [{}, [], 1]);
+    assert.ok(r.says(/flatten done/)[0] > lag);
+  });
+
+  test("a new position closed by hand before the account showed it: the bot carries on by itself", async () => {
+    const r = await run({ until: 22 * MIN, score: [[0, 60], [12 * MIN, -60]], hand: [[4 * MIN, "BTC", 0]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
+    assert.deepEqual([r.pos.BTC.szi < 0, r.pos.ETH.szi < 0, stopped(r), r.most], [true, true, COINS, 1]);
+  });
+
+  test("a position opened again after one closed by hand gets its own stop", async () => {
+    const r = await run({ until: 11 * MIN, px: [[3 * MIN, "BTC", 90]], hand: [[4 * MIN, "BTC", 0]] });
+    assert.deepEqual([r.pos.BTC.entry, stopped(r), r.says(/NO STOP/)], [90, COINS, []]);
+    assert.equal(+r.open.find((o) => o.coin === "BTC").triggerPx, 79.2);
   });
 
   test("run now while the account does not show the last order: nothing is ordered twice", async () => {

@@ -39,9 +39,16 @@ export async function settlePositions({ read, before, fills, tries = 6, delayMs 
 /** After this long an order that got no answer, and that the account does not show, counts as lost. */
 export const LOST_MS = 300_000;
 
+/** Is a flatten request too old to carry out, or of unknown age? What is open by now may not be what it was meant for. */
+export const flattenStale = (ctl, now) => !!ctl.flatten && !(Math.abs(now - ctl.flattenAt) < LOST_MS);
+
+/** The orders still worth waiting for when the bot starts: those saved less than LOST_MS ago. */
+export const recentOrders = (saved, now) => Object.fromEntries(Object.entries(saved ?? {}).filter(([, x]) => Math.abs(now - x?.at) < LOST_MS));
+
 /**
  * Remember the orders whose effect the account has to show before the bot can rely on its view.
- * `expecting`: coin -> { szi: size before, filled, own: only flatten orders, closing: a flatten filled, at }.
+ * `expecting`: coin -> { szi: size before, filled, own: only flatten orders, closing: a flatten filled, at,
+ * oids: the orders that filled }.
  * An entry that is still there keeps its size and time. Mutates and returns `expecting`.
  */
 export function expectOrders(expecting, fills, before, now) {
@@ -49,6 +56,7 @@ export function expectOrders(expecting, fills, before, now) {
     if (!(f.filled > 0 || f.unknown)) continue;
     const x = expecting[f.coin] ??= { szi: before[f.coin]?.szi ?? 0, filled: false, own: true, closing: false, at: now }, flatten = f.tag === "FLATTEN";
     if (f.filled > 0) x.filled = true;
+    if (f.filled > 0 && f.oid) (x.oids ??= []).push(f.oid);
     if (!flatten) x.own = false; else if (f.filled > 0) x.closing = true;
   }
   return expecting;
@@ -56,11 +64,29 @@ export function expectOrders(expecting, fills, before, now) {
 
 /**
  * Forget what the account shows by now. An unanswered order is dropped after LOST_MS, a filled one only
- * once it is seen, except with `forget` (stop upkeep off), where nothing depends on it for longer.
+ * once it is seen (or see dropUndone), except with `forget` (stop upkeep off), where nothing depends on it for longer.
  */
 export function dropSeen(expecting, positions, { blocks = {}, now = 0, forget = false } = {}) {
   for (const [coin, x] of Object.entries(expecting))
     if (blocks[coin] || (positions[coin]?.szi ?? 0) !== x.szi || (now - x.at >= LOST_MS && (forget || !x.filled))) delete expecting[coin];
+}
+
+/** Filled orders that the account has not shown for LOST_MS. */
+export const overdue = (expecting, now) => Object.keys(expecting).filter((c) => expecting[c].filled && now - expecting[c].at >= LOST_MS);
+
+/**
+ * Forget overdue orders that were undone since, for example because the position was closed by hand: the
+ * account is then right to show the size from before. `fills` must hold every one of the coin's orders, and
+ * everything filled from the first of them on must add up to nothing.
+ */
+export function dropUndone(expecting, fills, now) {
+  for (const coin of overdue(expecting, now)) {
+    const oids = expecting[coin].oids ?? [], own = fills.filter((f) => f.coin === coin && oids.includes(f.oid));
+    if (!oids.length || !oids.every((oid) => own.some((f) => f.oid === oid))) continue;
+    const from = Math.min(...own.map((f) => f.time));
+    const net = fills.filter((f) => f.coin === coin && f.time >= from).reduce((n, f) => n + (f.side === "B" ? 1 : -1) * Number(f.sz), 0);
+    if (Math.abs(net) < 1e-7) delete expecting[coin];
+  }
 }
 
 /**

@@ -24,6 +24,8 @@ export function attempt(what, fn) {
 
 export const readControl = () => ({ ...DEFAULT_CONTROL, ...readJson(PATHS.control, {}) });
 export function updateControl(patch) { const next = { ...readControl(), ...patch }; writeJson(PATHS.control, next); return next; }
+/** Ask the bot to flatten. The time goes with it: a request is only good for a few minutes (flattenStale). */
+export const requestFlatten = () => updateControl({ flatten: true, flattenAt: Date.now() });
 export const readState = () => readJson(PATHS.state, null);
 
 export function logEvent(event) {

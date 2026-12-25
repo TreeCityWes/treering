@@ -139,7 +139,7 @@ export async function sendOrders(exchange, orders, builderFee) {
   catch (e) { return orders.map((o) => ({ coin: o.coin, tag: o.tag, error: e.message ?? String(e), ...(e?.name === "ApiRequestError" ? {} : { unknown: true }) })); }
   return orders.map((o, i) => [o, statuses[i] ?? { error: "no result for this order" }, !statuses[i]]).map(([o, s, unknown]) => ({
     coin: o.coin, tag: o.tag, ...(unknown ? { unknown } : {}),
-    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx) } : {}),
+    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx), oid: s.filled.oid } : {}),
     ...(s.resting ? { resting: s.resting.oid } : {}),
     ...(s.error ? { error: s.error } : {}),
   }));
