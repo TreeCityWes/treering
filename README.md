@@ -26,6 +26,8 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Trailing stop | Arms at +8%, moves to breakeven +0.1%, then trails 8% behind the best price; only tightens |
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
+| Flatten | Closes every position the bot can trade, then pauses. A stop is removed only once its position is seen to be closed; anything still open keeps its stop and you are told |
+| State not saved | While the bot cannot write its state (a full disk), it sends no new orders but keeps stops up to date |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
 | Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15 |
 
@@ -123,6 +125,7 @@ systemctl --user daemon-reload && systemctl --user enable --now treering-watchdo
 | `src/bot.js` | The cycle: signal → targets → orders → stop sync → alerts |
 | `src/strategy.js` | Target sizing and order building (pure, tested) |
 | `src/stops.js` | Hard stop, trailing stop, re-entry block, exchange sync |
+| `src/orders.js` | Order results, waiting for the account to catch up, flatten outcome (pure, tested) |
 | `src/hl.js` | Hyperliquid reads, signal fetch, order sending |
 | `src/tui.js`, `src/tui/` | Dashboard |
 | `src/alerts.js`, `src/watchdog.js` | Telegram alerts and the watchdog |

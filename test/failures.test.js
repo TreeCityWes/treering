@@ -1,0 +1,167 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { orderStatuses, retry, settlePositions, flattenResult, cycleDue } from "../src/orders.js";
+import { sendOrders, loadMarkets } from "../src/hl.js";
+import { detectStopFills, syncStops, cancelAllStops } from "../src/stops.js";
+import { stopAlerts } from "../src/alerts.js";
+import { attempt } from "../src/control.js";
+
+const sleep = async () => {};
+const markets = { BTC: { asset: 0, szDecimals: 5, dex: "" }, ETH: { asset: 1, szDecimals: 4, dex: "" } };
+const sc = { enabled: true, stopLossPct: 0.12, stopSlippage: 0.1, trailArmPct: 0.08, trailPct: 0.08, reentryWeightChange: 0.25 };
+// The error the SDK throws when some orders in a batch were rejected.
+const partial = (statuses) => Object.assign(new Error("order 1: rejected"), { name: "ApiRequestError", response: { status: "ok", response: { type: "order", data: { statuses } } } });
+const orders = [{ coin: "BTC", tag: "OPEN", wire: {} }, { coin: "ETH", tag: "OPEN", wire: {} }];
+
+test("a partly rejected batch still gives one status per order", async () => {
+  const st = [{ resting: { oid: 1 } }, { error: "no" }];
+  assert.deepEqual(await orderStatuses({ order: async () => { throw partial(st); } }, {}), st);
+  await assert.rejects(orderStatuses({ order: async () => { throw new Error("timed out"); } }, {}), /timed out/);
+});
+
+test("a send with no answer is marked unknown; a refusal by the exchange is not", async () => {
+  const lost = await sendOrders({ order: async () => { throw new Error("timed out"); } }, orders, false);
+  assert.deepEqual(lost.map((f) => f.unknown), [true, true]);
+  const refused = await sendOrders({ order: async () => { throw Object.assign(new Error("bad key"), { name: "ApiRequestError", response: { status: "err", response: "bad key" } }); } }, orders, false);
+  assert.deepEqual(refused.map((f) => [f.error, f.unknown]), [["bad key", undefined], ["bad key", undefined]]);
+});
+
+test("settlePositions rides out failed reads and never throws", async () => {
+  let n = 0;
+  const read = async () => { n++; if (n < 3) throw new Error("429"); return n < 4 ? {} : { BTC: { szi: 0.001 } }; };
+  assert.deepEqual(await settlePositions({ read, before: {}, fills: [{ coin: "BTC", filled: 0.001 }], sleep }), { positions: { BTC: { szi: 0.001 } }, settled: true });
+  assert.equal(n, 4);
+  const down = await settlePositions({ read: async () => { throw new Error("down"); }, before: { ETH: { szi: 1 } }, fills: [{ coin: "ETH", unknown: true }], sleep });
+  assert.deepEqual(down, { positions: { ETH: { szi: 1 } }, settled: false });
+});
+
+test("settlePositions reads nothing when no order can have changed a position", async () => {
+  const r = await settlePositions({ read: async () => assert.fail("read"), before: {}, fills: [{ coin: "BTC", error: "no" }], sleep });
+  assert.equal(r.settled, true);
+});
+
+test("retry gives up after its tries and passes the last error on", async () => {
+  let n = 0;
+  assert.equal(await retry(async () => { if (++n < 3) throw new Error("x"); return n; }, { sleep }), 3);
+  await assert.rejects(retry(async () => { n++; throw new Error("still down"); }, { sleep }), /still down/);
+  assert.equal(n, 6);
+});
+
+test("flatten reports what is still open, not sent, or unconfirmed", () => {
+  const f = (o) => flattenResult({ skip: null, positions: {}, markets, settled: true, ...o });
+  assert.deepEqual([f({}).ok, f({}).msg], [true, "flatten done; bot paused"]);
+  assert.match(f({ positions: { BTC: { szi: -0.1 }, ETH: { szi: 0 } } }).msg, /incomplete: BTC still open/);
+  assert.match(f({ skip: "dry-run (live is off)" }).msg, /not sent: dry-run/);
+  assert.equal(f({ skip: "dry-run (live is off)" }).ok, false);
+  assert.equal(f({ settled: false }).ok, false);
+  assert.equal(f({ skip: "no orders needed" }).ok, true);
+  assert.equal(f({ positions: { OTHER: { szi: 1 } } }).ok, true); // not a market the bot can trade
+});
+
+/** A small account: positions, resting stops, and an exchange that records what it is sent. */
+function account({ positions, open = [], statuses }) {
+  const sent = [];
+  return { sent, positions, info: { frontendOpenOrders: async () => open }, exchange: {
+    cancel: async (r) => { sent.push(["cancel", r.cancels.map((c) => c.o)]); },
+    order: async (r) => { sent.push(["place", r.orders.map((o) => o.a)]); if (statuses?.some((s) => s.error)) throw partial(statuses); return { response: { data: { statuses: statuses ?? r.orders.map((_, i) => ({ resting: { oid: 900 + i } })) } } }; },
+  } };
+}
+const stop = (coin, oid) => ({ coin, oid, isTrigger: true, reduceOnly: true, orderType: "Stop Market", side: "A", sz: "0.001", triggerPx: "44000" });
+const sync = (a, book, over = {}) => syncStops({ info: a.info, exchange: a.exchange, owner: "0x0", markets, book, positions: a.positions, mids: { BTC: 50000, ETH: 2000 }, sc, send: true, builder: null, ...over });
+
+test("after a flatten that closed only ETH, the BTC stop stays and the ETH stop goes", async () => {
+  const a = account({ positions: { BTC: { szi: 0.001, entryPx: 50000 } }, open: [stop("BTC", 1), stop("ETH", 2)] });
+  const res = await sync(a, { trail: { ETH: { side: 1 } }, oids: { BTC: 1, ETH: 2 }, blocks: {} });
+  assert.deepEqual(a.sent, [["cancel", [2]]]);
+  assert.deepEqual(res.rows.map((r) => [r.coin, r.status]), [["BTC", "resting"]]);
+  // With stop upkeep off, flatten cancels directly and skips what is still open.
+  const b = account({ positions: {}, open: [stop("BTC", 1), stop("ETH", 2)] });
+  assert.equal(await cancelAllStops({ info: b.info, exchange: b.exchange, owner: "0x0", markets, keep: ["BTC"] }), 1);
+  assert.deepEqual(b.sent, [["cancel", [2]]]);
+});
+
+test("one rejected stop does not hide the one that was accepted", async () => {
+  const a = account({ positions: { BTC: { szi: 0.001, entryPx: 50000 }, ETH: { szi: 0.01, entryPx: 2000 } }, statuses: [{ resting: { oid: 501 } }, { error: "would trigger" }] });
+  const book = { trail: {}, oids: {}, blocks: {} }, res = await sync(a, book);
+  assert.deepEqual(res.rows.map((r) => r.status), ["resting", "placing"]);
+  assert.deepEqual(book.oids, { BTC: 501 });
+  assert.match(res.events[1].msg, /stop ETH: would trigger/);
+});
+
+const signal = { coins: [{ coin: "BTC", score: 40 }] };
+const fillsAt = (time, oid) => ({ userFillsByTime: async ({ startTime }) => [{ oid, time, px: "44000", sz: "0.001", closedPnl: "-6", dir: "Close Long" }].filter((f) => f.time >= startTime) });
+
+test("a stop that fills after the positions were read is found on the next check", async () => {
+  const book = { trail: { BTC: { side: 1 } }, oids: { BTC: 77 }, blocks: {}, lastCheck: 1_000_000 }, info = fillsAt(1_299_000, 77);
+  await detectStopFills({ info, owner: "0x0", book, positions: { BTC: { szi: 0.001 } }, signal, sc, now: 1_300_000 }); // still shown as open
+  assert.deepEqual(book.blocks, {});
+  const ev = await detectStopFills({ info, owner: "0x0", book, positions: {}, signal, sc, now: 1_600_000 });
+  assert.equal(ev.filter((e) => e.stop).length, 1);
+  assert.equal(book.blocks.BTC.weight, 0.4);
+  // Found once: the same fill is not reported again.
+  assert.deepEqual(await detectStopFills({ info, owner: "0x0", book, positions: {}, signal, sc, now: 1_610_000 }), []);
+});
+
+test("a stop that fills just before it is replaced, or before the position is seen as closed, still counts", async () => {
+  const check = (book, now) => detectStopFills({ info: fillsAt(1_299_000, 77), owner: "0x0", book, positions: {}, signal, sc, now });
+  // The account still shows the position, so a new stop (900) takes the place of the filled one (77).
+  const a = { trail: { BTC: { side: 1, entry: 50000, best: 50000, stopPx: 44000 } }, oids: { BTC: 77 }, blocks: {}, lastCheck: 1_300_000 };
+  await sync(account({ positions: { BTC: { szi: 0.001, entryPx: 50000 } } }), a);
+  assert.deepEqual([a.oids.BTC, a.past.BTC], [900, 77]);
+  await check(a, 1_600_000);
+  assert.equal(a.blocks.BTC.side, 1);
+  assert.deepEqual([a.oids, a.past], [{}, {}]);
+  // The position is already gone when the stops are synced.
+  const b = { trail: { BTC: { side: 1 } }, oids: { BTC: 77 }, blocks: {}, lastCheck: 1_300_000 };
+  await sync(account({ positions: {} }), b);
+  await check(b, 1_600_000);
+  assert.equal(b.blocks.BTC.side, 1);
+});
+
+test("replacing a stop that did not fill leaves nothing behind", async () => {
+  const book = { trail: {}, oids: { BTC: 5 }, blocks: {}, lastCheck: 1_300_000 };
+  await sync(account({ positions: { BTC: { szi: 0.001, entryPx: 50000 } } }), book);
+  assert.deepEqual(book.past, { BTC: 5 });
+  await detectStopFills({ info: { userFillsByTime: async () => [] }, owner: "0x0", book, positions: { BTC: { szi: 0.001 } }, signal, sc, now: 1_600_000 });
+  assert.deepEqual([book.past, book.oids, book.blocks], [{}, { BTC: 900 }, {}]);
+});
+
+test("a delisted market matters only if it is traded", async () => {
+  const info = { perpDexs: async () => [null, { name: "xyz" }], meta: async (a) => ({ universe: a?.dex ? [{ name: "xyz:OLD", szDecimals: 2, isDelisted: true }] : [{ name: "BTC", szDecimals: 5 }] }) };
+  const skipped = [];
+  const m = await loadMarkets(info, ["BTC", "xyz:OLD"], { required: ["BTC"], onSkip: (c) => skipped.push(...c) });
+  assert.deepEqual([Object.keys(m), m.BTC.asset, skipped], [["BTC"], 0, ["xyz:OLD"]]);
+  await assert.rejects(loadMarkets(info, ["BTC", "xyz:OLD"], { required: ["BTC", "xyz:OLD"] }), /delisted/);
+  await assert.rejects(loadMarkets(info, ["BTC", "xyz:OLD"]), /delisted/);
+  await assert.rejects(loadMarkets(info, ["BTC", "ETH"], { required: ["BTC", "ETH"] }), /not found on Hyperliquid: ETH/);
+  await assert.rejects(loadMarkets(info, ["abc:X"]), /Unknown perp dex abc/);
+  assert.deepEqual(await loadMarkets(info, ["abc:X"], { required: [] }), {});
+});
+
+test("stop alerts: at once after orders, on the second failure otherwise, then one recovery", () => {
+  const A = {}, bad = { stopSyncError: "429", fills: [] }, ok = { positions: {}, stops: [] };
+  assert.deepEqual(stopAlerts(A, bad, true), []);
+  assert.match(stopAlerts(A, bad, true)[0], /Could not check/);
+  assert.deepEqual(stopAlerts(A, bad, true), []);
+  assert.match(stopAlerts(A, ok, true)[0], /can be checked again/);
+  assert.deepEqual(stopAlerts(A, ok, true), []);
+  assert.match(stopAlerts({}, { ...bad, fills: [{}] }, true)[0], /after sending orders/);
+  // A position opened this cycle counts, although the cycle began without it.
+  assert.match(stopAlerts({}, { positions: {}, held: 1, stops: [{ status: "placing" }] }, true)[0], /Only 0\/1/);
+});
+
+test("requests run at once, but an unfinished one waits; the schedule carries on", () => {
+  const due = (ctl, now, holdUntil) => cycleDue({ ctl, now, nextCycleAt: 1000, holdUntil });
+  assert.equal(due({ flatten: true }, 10), "flatten");
+  assert.equal(due({ runNow: true }, 10), "manual");
+  assert.equal(due({ flatten: true }, 10, 50), null);
+  assert.equal(due({ flatten: true }, 50, 50), "flatten");
+  assert.equal(due({ flatten: true }, 1000, 2000), "schedule");
+  assert.equal(due({}, 999), null);
+});
+
+test("attempt reports a failed write instead of throwing", (t) => {
+  t.mock.method(console, "error", () => {});
+  assert.equal(attempt("x", () => { throw new Error("ENOSPC"); }), false);
+  assert.equal(attempt("x", () => {}), true);
+});

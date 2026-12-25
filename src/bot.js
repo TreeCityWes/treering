@@ -11,6 +11,9 @@ import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money }
 import { initPaper, stepPaper, paperSummary, scoresFor, paperCoins, candleRange, paperHours, PAPER_VERSION } from "./paper.js";
 import { fetchPnl } from "./ledger.js";
 import { recordCycle } from "./history.js";
+import { settlePositions, retry, flattenResult, heldCoins, cycleDue } from "./orders.js";
+import { attempt } from "./control.js";
+import { stopAlerts } from "./alerts.js";
 
 const once = process.argv.includes("--once");
 const MIN_EQUITY = 15;
@@ -21,11 +24,13 @@ const cfg = loadConfig();
 const creds = loadCredentials();
 const network = creds.network ?? cfg.network;
 const { info, exchange, agent } = makeClients({ ...creds, network });
-const markets = await loadMarkets(info, ALL_MARKETS);
+const markets = await loadMarkets(info, ALL_MARKETS, { required: cfg.markets, onSkip: (coins) => say(`not on Hyperliquid any more, ignored because they are not traded: ${coins.join(", ")}`, { kind: "control" }) });
 let state = readState() ?? {};
 // Stop book: trail state, resting stop oids, re-entry blocks. Persisted across restarts.
 const book = { trail: {}, oids: {}, blocks: {}, ...readJson(PATHS.stops, {}) };
-const saveBook = () => writeJson(PATHS.stops, book);
+const saveBook = () => attempt("saving stops", () => writeJson(PATHS.stops, book));
+// False while state cannot be written. The bot then holds, because a restart would lose what it did.
+let stored = saveBook();
 // Paper scoreboard (paper.js): alternative rule sets tracked alongside live trading.
 let paper = readJson(PATHS.paper, null);
 // A scoreboard from an older set of variants is kept aside and a new one starts from the live account.
@@ -64,11 +69,10 @@ async function alertsFor(prev, out, stopEvents) {
     const d = (out.agentValidUntil - Date.now()) / 864e5;
     if (d < 7 && A.expiryWarned !== today) { A.expiryWarned = today; msgs.push(`⏳ API wallet expires in ${Math.max(0, d).toFixed(1)} days. Authorize a new one on X1 Terminal's /API page and update .env.agent, or trading stops.`); }
   }
-  const held = Object.values(out.positions ?? {}).filter((p) => Math.abs(p.szi) > 0).length;
-  const resting = (out.stops ?? []).filter((x) => x.status === "resting").length;
-  const missing = !out.error && held > 0 && cfg.stops.enabled && resting < held;
-  if (missing && !A.stopsMissing) { A.stopsMissing = true; msgs.push(`⚠️ Only ${resting}/${held} positions have a stop-loss resting on the exchange`); }
-  else if (!missing && A.stopsMissing && !out.error) { A.stopsMissing = false; msgs.push(`✅ All ${held} positions have resting stops again`); }
+  msgs.push(...stopAlerts(A, out, cfg.stops.enabled));
+  if (out.flattenResult && !out.flattenResult.ok) msgs.push(`⚠️ ${out.flattenResult.msg}`);
+  if (!stored && !A.storage) { A.storage = true; msgs.push("⚠️ The bot cannot save its state (is the disk full?). It sends no new orders until it can; stop-losses are still kept up to date."); }
+  else if (stored && A.storage) { delete A.storage; msgs.push("✅ State is being saved again"); }
   if (prev.day && out.day && prev.day !== out.day) msgs.push(dailySummary(prev, out));
   // P&L that doesn't reconcile means an untracked flow (a spot sale, a transfer type we don't parse) or a bug.
   const p = out.pnl;
@@ -76,7 +80,7 @@ async function alertsFor(prev, out, stopEvents) {
     A.pnlWarned = today;
     msgs.push(`⚠️ P&L doesn't reconcile: equity change ${money(p.total, true)} vs fills/fees/funding/open ${money(p.explained, true)} (gap ${money(p.residual, true)}).${p.unknownLedgerTypes.length ? ` Unparsed ledger types: ${p.unknownLedgerTypes.join(", ")}.` : ""} Check for transfers or spot trades.`);
   }
-  saveAlertState(A);
+  attempt("saving alert state", () => saveAlertState(A));
   for (const m of msgs) await notify(m);
 }
 let stopping = false;
@@ -94,7 +98,7 @@ async function cycle(reason) {
   const ctl = readControl();
   const started = Date.now();
   const stopEvents = [];
-  const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, rows: [], orders: [], fills: [] };
+  const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, stopSyncError: null, flattenResult: null, rows: [], orders: [], fills: [] };
   try {
     // A failed signal fetch must not fail the cycle: stop upkeep, flatten and P&L do not need it.
     const [snap, sig] = await Promise.all([snapshot(info, creds.owner, markets), fetchSignal().then((s) => ({ s }), (e) => ({ err: e?.message ?? String(e) }))]);
@@ -112,9 +116,10 @@ async function cycle(reason) {
     const dd = drawdownCheck(state.peakEquity, snap.equity, cfg.maxDrawdownPct);
     let peakEquity = dd.peak;
     if (dd.hit && !ctl.paused && !ctl.flatten) {
-      updateControl({ paused: true }); ctl.paused = true; out.paused = true;
+      ctl.paused = true; out.paused = true;
+      const saved = attempt("saving the pause", () => updateControl({ paused: true }));
       out.drawdownStop = { peak: dd.peak, equity: snap.equity, pct: dd.dd };
-      peakEquity = snap.equity;
+      if (saved) peakEquity = snap.equity; // not saved: keep the mark, so the next cycle pauses again
       say(`drawdown stop: equity $${snap.equity.toFixed(2)} is ${(dd.dd * 100).toFixed(1)}% below its peak $${dd.peak.toFixed(2)}; bot paused`, { kind: "control" });
     }
     // Prices for every coin in the signal, traded or not, so history can be used to test other markets.
@@ -145,6 +150,7 @@ async function cycle(reason) {
     else if (!ctl.flatten && signalAge > cfg.maxSignalAgeSec) out.skip = `signal stale (${Math.round(signalAge)}s old)`;
     else if (!ctl.flatten && snap.equity < MIN_EQUITY) out.skip = `equity $${snap.equity.toFixed(2)} below $${MIN_EQUITY}`;
     else if (ctl.paused && !ctl.flatten) out.skip = "paused";
+    else if (!stored && !ctl.flatten) out.skip = "state cannot be saved";
     else if (!out.orders.length) out.skip = "no orders needed";
 
     if (!out.skip && !ctl.live) out.skip = "dry-run (live is off)";
@@ -153,25 +159,27 @@ async function cycle(reason) {
       for (const f of out.fills) say(`${f.tag} ${f.coin}: ${f.error ? `ERROR ${f.error}` : f.filled ? `filled ${f.filled} @ ${f.avgPx}` : "not filled"}`, { kind: "fill", ...f });
     }
     // Stop sync: every open position gets one resting stop on the exchange (after this cycle's fills).
+    // Nothing between the orders and this point may throw, or a new position would wait for its stop.
+    // A flatten takes the same path: stops are removed only from coins that are seen to be flat.
     const approved = me && me.validUntil > Date.now();
-    if (ctl.flatten && !out.skip && approved) {
-      const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets });
-      book.trail = {}; book.oids = {};
-      if (n) say(`flatten: cancelled ${n} resting stop(s)`, { kind: "control" });
-    } else if (sc.enabled && approved) {
-      // After fills, Hyperliquid's account view can lag by a moment. Re-read until every filled coin's
-      // size has changed from the pre-trade snapshot (up to ~6s), so stops are sized to the new position.
-      let positions = snap.positions;
-      const filled = out.fills.filter((f) => f.filled > 0).map((f) => f.coin);
-      for (let i = 0; filled.length && i < 6; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
-        positions = (await snapshot(info, creds.owner, markets)).positions;
-        if (filled.every((c) => (positions[c]?.szi ?? 0) !== (snap.positions[c]?.szi ?? 0))) break;
-      }
+    let positions = snap.positions, settled = true;
+    if (out.fills.length && (sc.enabled || ctl.flatten)) {
+      ({ positions, settled } = await settlePositions({ read: async () => (await snapshot(info, creds.owner, markets)).positions, before: snap.positions, fills: out.fills }));
+      if (!settled) say("the account does not show every order yet; using its last reading", { kind: "error" });
+    }
+    if (sc.enabled && approved) {
+      out.held = heldCoins(positions).length;
       const send = ctl.live || sc.whenNotLive;
-      const res = await syncStops({ info, exchange, owner: creds.owner, markets, book, positions, mids: snap.mids, sc, send, builder: cfg.builderFee ? X1_BUILDER : null });
-      out.stops = res.rows;
-      for (const e of res.events) say(e.msg, e);
+      try {
+        const res = await retry(() => syncStops({ info, exchange, owner: creds.owner, markets, book, positions, mids: snap.mids, sc, send, builder: cfg.builderFee ? X1_BUILDER : null }));
+        out.stops = res.rows;
+        for (const e of res.events) say(e.msg, e);
+      } catch (e) { out.stopSyncError = e.message ?? String(e); say(`stop check failed: ${out.stopSyncError}`, { kind: "error" }); }
+    } else if (ctl.flatten && !out.skip && approved) {
+      try {
+        const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: heldCoins(positions) });
+        if (n) say(`flatten: cancelled ${n} resting stop(s)`, { kind: "control" });
+      } catch (e) { say(`flatten: cancelling stops failed: ${e.message}`, { kind: "error" }); }
     }
     out.blocks = book.blocks;
     saveBook();
@@ -199,7 +207,11 @@ async function cycle(reason) {
       const upnl = Object.values(snap.positions).reduce((n, p) => n + (p.upnl || 0), 0);
       out.pnl = await fetchPnl(info, creds.owner, { equity: snap.equity, upnl, unified: snap.mode === "unifiedAccount", asOf: snapAt });
     } catch (e) { out.pnlError = e.message ?? String(e); out.pnl = state.pnl ? { ...state.pnl, stale: true } : null; }
-    if (ctl.flatten) { updateControl({ flatten: false, paused: true }); out.paused = true; say(out.skip ? `flatten requested but not sent: ${out.skip}` : "flatten done; bot paused", { kind: "control" }); }
+    if (ctl.flatten) {
+      out.flattenResult = flattenResult({ skip: out.skip, positions, markets, settled });
+      attempt("saving the pause", () => updateControl({ flatten: false, paused: true })); out.paused = true;
+      say(out.flattenResult.msg, { kind: out.flattenResult.ok ? "control" : "error" });
+    }
     say(`cycle: equity $${snap.equity.toFixed(2)}, ${out.orders.length} order(s)${out.skip ? `, not sent: ${out.skip}` : ", sent"}`, { kind: "cycle", equity: snap.equity, orders: out.orders.length, skip: out.skip, live: ctl.live });
   } catch (err) {
     out.error = err instanceof Error ? err.message : String(err);
@@ -210,7 +222,7 @@ async function cycle(reason) {
   out.nextCycleAt = once ? null : Date.now() + cfg.intervalSec * 1000;
   const prev = state;
   state = { ...state, ...out, day: out.day ?? state.day, dayStart: out.dayStart ?? state.dayStart, pnl: out.pnl ?? state.pnl ?? null };
-  writeJson(PATHS.state, state);
+  stored = attempt("saving state", () => writeJson(PATHS.state, state)) && saveBook();
   try { recordCycle(out); } catch (e) { console.error(`history: ${e.message}`); }
   await alertsFor(prev, out, stopEvents).catch((e) => console.error(`alerts: ${e.message}`));
 }
@@ -221,17 +233,22 @@ say(`treering bot started (${network}, owner ${creds.owner}, agent ${agent}, mar
 if (readControl().live) say("LIVE trading is ON", { kind: "control" });
 // Announce starts, but at most once per 10 minutes so a crash loop doesn't flood Telegram.
 if (alertsEnabled() && !once && Date.now() - (A.lastStart ?? 0) > 600_000) {
-  A.lastStart = Date.now(); saveAlertState(A);
+  A.lastStart = Date.now(); attempt("saving alert state", () => saveAlertState(A));
   await notify(`▶ Treering bot started (${network}, ${readControl().live ? "LIVE" : "dry-run"}, markets ${cfg.markets.join(" ")})`);
 }
 await cycle(once ? "once" : "startup");
 
+let holdUntil = 0;
 while (!once && !stopping) {
   await new Promise((r) => setTimeout(r, 1000));
-  const ctl = readControl();
-  if (ctl.runNow || ctl.flatten) { updateControl({ runNow: false }); await cycle(ctl.flatten ? "flatten" : "manual"); }
-  else if (Date.now() >= state.nextCycleAt) await cycle("schedule");
+  const reason = cycleDue({ ctl: readControl(), now: Date.now(), nextCycleAt: state.nextCycleAt, holdUntil });
+  if (!reason) continue;
+  if (reason !== "schedule") attempt("clearing the request", () => updateControl({ runNow: false }));
+  await cycle(reason);
+  // A request that is still pending (the cycle failed, or the flag could not be cleared) waits 10s.
+  const left = readControl();
+  holdUntil = left.flatten || left.runNow ? Date.now() + 10_000 : 0;
 }
 say("treering bot stopped", { kind: "stop" });
 if (!once) await notify("■ Treering bot stopped. Open positions keep their resting stop-losses.");
-writeJson(PATHS.state, { ...state, pid: null, nextCycleAt: null });
+attempt("saving state", () => writeJson(PATHS.state, { ...state, pid: null, nextCycleAt: null }));

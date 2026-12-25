@@ -7,6 +7,7 @@
 //  - Re-entry block: after a stop fills, the coin is blocked from re-opening until the signal
 //    flips direction, goes flat (|score| < deadband), leaves the signal, or its weight changes by
 //    more than reentryWeightChange (relative).
+import { orderStatuses } from "./orders.js";
 import { DEADBAND } from "./config.js";
 import { formatPrice, formatSize } from "./strategy.js";
 
@@ -62,15 +63,26 @@ export function stopOrder(m, side, size, stopPx, sc) {
 
 const isOurStop = (o) => o.isTrigger && o.reduceOnly && /Stop/.test(o.orderType ?? "");
 
+// A stop can fill while a cycle is running, after the positions were read. Fills are therefore looked
+// up from a little before the last check, and the previous order id of a coin is kept in book.past
+// for one more check when its stop is replaced or its position is gone. Fills are matched by order id,
+// so looking at the same ones twice is harmless.
+const CHECK_OVERLAP_MS = 120_000;
+function setOid(book, coin, oid) {
+  const old = book.oids[coin];
+  if (old && old !== oid) (book.past ??= {})[coin] = old;
+  if (oid) book.oids[coin] = oid; else delete book.oids[coin];
+}
+
 /**
  * Detect stops that filled since the last check and update blocks.
- * book: persisted {trail, oids, blocks, lastCheck}. Returns events for logging.
+ * book: persisted {trail, oids, past, blocks, lastCheck}. Returns events for logging.
  * `signal` may be the last known reading when the live fetch failed; pass canRelease: false then.
  */
 export async function detectStopFills({ info, owner, book, positions, signal, sc, now, canRelease = true }) {
   const events = [];
-  const since = book.lastCheck ?? now - 3600_000;
-  const watched = Object.entries(book.oids ?? {});
+  const since = book.lastCheck == null ? now - 3600_000 : book.lastCheck - CHECK_OVERLAP_MS;
+  const watched = [...Object.entries(book.oids ?? {}), ...Object.entries(book.past ?? {})];
   if (watched.length) {
     const fills = await info.userFillsByTime({ user: owner, startTime: since });
     for (const [coin, oid] of watched) {
@@ -80,9 +92,9 @@ export async function detectStopFills({ info, owner, book, positions, signal, sc
         const score = signal.coins.find((c) => c.coin === coin || c.coin === coin.split(":").at(-1))?.score ?? null;
         const side = book.trail?.[coin]?.side ?? (hit.dir?.includes("Long") ? 1 : -1);
         book.blocks[coin] = { side, weight: (score ?? side * DEADBAND) / 100, at: hit.time, px: Number(hit.px), pnl: Number(hit.closedPnl) };
-        delete book.trail[coin]; delete book.oids[coin];
+        delete book.trail[coin]; delete book.oids[coin]; delete book.past?.[coin];
         events.push({ kind: "fill", msg: `STOP ${coin}: filled ${hit.sz} @ ${hit.px} (pnl ${Number(hit.closedPnl).toFixed(2)}); re-entry blocked`, coin, stop: true });
-      }
+      } else if (!hit && book.past?.[coin] === oid) delete book.past[coin];
     }
   }
   // Blocks are only lifted on a fresh reading: when the signal could not be fetched (canRelease
@@ -116,14 +128,14 @@ export async function syncStops({ info, exchange, owner, markets, book, position
     const match = mine.find((o) => Number(o.sz) === Number(want.s) && Number(o.triggerPx) === Number(want.t.trigger.triggerPx) && o.side === (want.b ? "B" : "A"));
     for (const o of mine) if (o !== match) cancels.push({ coin, a: m.asset, o: o.oid });
     if (!match) places.push({ coin, wire: want, plan });
-    else book.oids[coin] = match.oid;
+    else setOid(book, coin, match.oid);
     book.trail[coin] = { ...plan, stopPx: Number(want.t.trigger.triggerPx) };
     const dist = mids[coin] > 0 ? Math.abs(plan.stopPx / mids[coin] - 1) : null;
     rows.push({ coin, side, size, entry: p.entryPx, stopPx: Number(want.t.trigger.triggerPx), armed: plan.armed, best: plan.best, distPct: dist, status: match ? "resting" : send ? "placing" : "planned" });
   }
   // Stops left on coins we no longer hold.
   for (const o of open) if (!(Math.abs(positions[o.coin]?.szi ?? 0) > 0) && markets[o.coin]) cancels.push({ coin: o.coin, a: markets[o.coin].asset, o: o.oid });
-  for (const coin of Object.keys(book.trail)) if (!(Math.abs(positions[coin]?.szi ?? 0) > 0)) { delete book.trail[coin]; delete book.oids[coin]; }
+  for (const coin of Object.keys(book.trail)) if (!(Math.abs(positions[coin]?.szi ?? 0) > 0)) { delete book.trail[coin]; setOid(book, coin, null); }
 
   if (!send) return { rows, events, cancels: cancels.length, places: places.length };
   if (cancels.length) {
@@ -134,13 +146,12 @@ export async function syncStops({ info, exchange, owner, markets, book, position
     try {
       const req = { orders: places.map((x) => x.wire), grouping: "na" };
       if (builder) req.builder = builder;
-      const res = await exchange.order(req);
-      const st = res.response?.data?.statuses ?? [];
+      const st = await orderStatuses(exchange, req);
       places.forEach((x, i) => {
         const s = st[i] ?? {};
         // Trigger orders come back as {resting:{oid}} (or a similar {<state>:{oid}} wrapper).
         const oid = s.resting?.oid ?? Object.values(s).find((v) => v && typeof v === "object" && v.oid)?.oid;
-        if (oid) { book.oids[x.coin] = oid; const r = rows.find((rr) => rr.coin === x.coin); if (r) r.status = "resting"; }
+        if (oid) { setOid(book, x.coin, oid); const r = rows.find((rr) => rr.coin === x.coin); if (r) r.status = "resting"; }
         events.push(s.error ? { kind: "error", msg: `stop ${x.coin}: ${s.error}` } : { kind: "control", msg: `stop ${x.coin} ${x.plan.side > 0 ? "sell" : "buy"} ${x.wire.s} @ trigger ${x.wire.t.trigger.triggerPx}${x.plan.armed ? " (trailing)" : ""}` });
       });
     } catch (e) { events.push({ kind: "error", msg: `stop placement failed: ${e.message}` }); }
@@ -148,10 +159,10 @@ export async function syncStops({ info, exchange, owner, markets, book, position
   return { rows, events, cancels: cancels.length, places: places.length };
 }
 
-/** Cancel every stop we manage (used by flatten). */
-export async function cancelAllStops({ info, exchange, owner, markets }) {
+/** Cancel the stops we manage, except on the coins in `keep`. For a flatten when stop upkeep is off. */
+export async function cancelAllStops({ info, exchange, owner, markets, keep = [] }) {
   const dexes = [...new Set(Object.values(markets).map((m) => m.dex))];
-  const open = (await Promise.all(dexes.map((dex) => info.frontendOpenOrders(dex ? { user: owner, dex } : { user: owner })))).flat().filter(isOurStop).filter((o) => markets[o.coin]);
+  const open = (await Promise.all(dexes.map((dex) => info.frontendOpenOrders(dex ? { user: owner, dex } : { user: owner })))).flat().filter(isOurStop).filter((o) => markets[o.coin] && !keep.includes(o.coin));
   if (open.length) await exchange.cancel({ cancels: open.map((o) => ({ a: markets[o.coin].asset, o: o.oid })) });
   return open.length;
 }

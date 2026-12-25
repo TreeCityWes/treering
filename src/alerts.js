@@ -45,6 +45,28 @@ export const alertState = () => readJson(ALERT_STATE, {});
 export const saveAlertState = (s) => writeJson(ALERT_STATE, s);
 
 /**
+ * Alerts about missing stops, on changes only. When the stops could not be checked at all, it says so
+ * at once if this cycle sent orders, otherwise on the second failure in a row. Mutates A.
+ */
+export function stopAlerts(A, out, enabled) {
+  if (out.error) return [];
+  if (out.stopSyncError) {
+    A.stopSyncFails = (A.stopSyncFails ?? 0) + 1;
+    if (A.stopSyncAlerted || !(out.fills?.length || A.stopSyncFails >= 2)) return [];
+    A.stopSyncAlerted = true;
+    return [`⚠️ Could not check the stop-losses (${out.stopSyncError})${out.fills?.length ? " after sending orders. A new position may have no stop yet" : ""}. The bot tries again next cycle.`];
+  }
+  const msgs = A.stopSyncAlerted ? ["✅ Stop-losses can be checked again"] : [];
+  delete A.stopSyncFails; delete A.stopSyncAlerted;
+  const held = out.held ?? Object.values(out.positions ?? {}).filter((p) => Math.abs(p.szi) > 0).length;
+  const resting = (out.stops ?? []).filter((x) => x.status === "resting").length;
+  const missing = held > 0 && enabled && resting < held;
+  if (missing && !A.stopsMissing) { A.stopsMissing = true; msgs.push(`⚠️ Only ${resting}/${held} positions have a stop-loss resting on the exchange`); }
+  else if (!missing && A.stopsMissing) { A.stopsMissing = false; msgs.push(`✅ All ${held} positions have resting stops again`); }
+  return msgs;
+}
+
+/**
  * Cycle-error alerts. One failed cycle (usually a single API timeout) is not reported: the first
  * alert goes out on the second failure in a row, another at six (~30 min), and "recovered" only
  * follows an alert that was sent. Mutates the alert state A; returns the messages to send.
