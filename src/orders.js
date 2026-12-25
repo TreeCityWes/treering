@@ -1,7 +1,7 @@
 // What happens around sending orders: reading the results, waiting for the account to catch up, and
 // reporting a flatten. Kept apart from bot.js so that failures can be tested without the exchange.
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+export const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Send a batch and return one status per order. The SDK throws when any order in the batch is
@@ -17,29 +17,23 @@ export async function orderStatuses(exchange, req) {
   }
 }
 
-/** Run fn until it succeeds, at most `tries` times. Only for calls that are safe to repeat. */
-export async function retry(fn, { tries = 3, delayMs = 2000, sleep = wait } = {}) {
-  for (let i = 1; ; i++) {
-    try { return await fn(); } catch (e) { if (i >= tries) throw e; }
-    await sleep(delayMs);
-  }
-}
-
 /**
  * Positions after orders were sent. Hyperliquid's account view can lag by a moment, so re-read until
  * every coin that filled, or whose result is unknown, has a different size than before (up to ~6s).
  * A failed read is retried, never thrown: the caller must still get to the stop sync. `settled` is
- * false when some expected change was not seen; `positions` is then the last good reading.
+ * false when some expected change was not seen; `positions` is then the last good reading. `read` is
+ * false when there was no good reading at all: `positions` is then from before the orders, and must not
+ * be used to place stops.
  */
 export async function settlePositions({ read, before, fills, tries = 6, delayMs = 1000, sleep = wait }) {
   const watch = fills.filter((f) => f.filled > 0 || f.unknown).map((f) => f.coin);
-  let positions = before, settled = !watch.length;
+  let positions = before, settled = !watch.length, seen = settled;
   for (let i = 0; !settled && i < tries; i++) {
     await sleep(delayMs);
-    try { positions = await read(); } catch { continue; }
+    try { positions = await read(); seen = true; } catch { continue; }
     settled = watch.every((c) => (positions[c]?.szi ?? 0) !== (before[c]?.szi ?? 0));
   }
-  return { positions, settled };
+  return { positions, settled, read: seen };
 }
 
 export const heldCoins = (positions, markets) => Object.keys(positions ?? {}).filter((c) => (!markets || markets[c]) && Math.abs(positions[c].szi) > 0);
@@ -55,10 +49,18 @@ export function flattenResult({ skip, positions, markets, settled }) {
 }
 
 /**
- * Why a cycle should start now, or null. Requests from the dashboard or ctl run at once, except until
- * `holdUntil`, which spaces out repeats of a request that could not be completed.
+ * Delay until the next cycle. After a cycle that could not confirm every stop the next one comes sooner:
+ * 15s, then 30s, 60s and so on up to the normal interval. `unsure` counts such cycles in a row. The
+ * early ones only check the stops (see cycleDue); orders keep to the normal interval.
  */
-export function cycleDue({ ctl, now, nextCycleAt, holdUntil = 0 }) {
+export const nextDelay = (intervalMs, unsure) => (unsure > 0 ? Math.min(intervalMs, 15_000 * 2 ** (unsure - 1)) : intervalMs);
+
+/**
+ * Why a cycle should start now, or null. Requests from the dashboard or ctl run at once, except until
+ * `holdUntil`, which spaces out repeats of a request that could not be completed. "recheck" is a cycle
+ * before `tradeAt`: it looks after the stops and sends no other orders.
+ */
+export function cycleDue({ ctl, now, nextCycleAt, tradeAt = 0, holdUntil = 0 }) {
   if ((ctl.flatten || ctl.runNow) && now >= holdUntil) return ctl.flatten ? "flatten" : "manual";
-  return now >= nextCycleAt ? "schedule" : null;
+  return now < nextCycleAt ? null : now < tradeAt ? "recheck" : "schedule";
 }

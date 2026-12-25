@@ -5,15 +5,16 @@ import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
 import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal } from "./strategy.js";
 import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
-import { detectStopFills, syncStops, cancelAllStops } from "./stops.js";
+import { detectStopFills, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
 import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money } from "./alerts.js";
 import { initPaper, stepPaper, paperSummary, scoresFor, paperCoins, candleRange, paperHours, PAPER_VERSION } from "./paper.js";
 import { fetchPnl } from "./ledger.js";
 import { recordCycle } from "./history.js";
-import { settlePositions, retry, flattenResult, heldCoins, cycleDue } from "./orders.js";
+import { settlePositions, flattenResult, heldCoins, cycleDue, nextDelay } from "./orders.js";
 import { attempt } from "./control.js";
 import { stopAlerts } from "./alerts.js";
+import { keepStops, unprotected } from "./stops.js";
 
 const once = process.argv.includes("--once");
 const MIN_EQUITY = 15;
@@ -84,6 +85,9 @@ async function alertsFor(prev, out, stopEvents) {
   for (const m of msgs) await notify(m);
 }
 let stopping = false;
+let unsure = 0; // cycles in a row that could not confirm every stop
+let expecting = {}; // coin -> size before an order that filled, or got no answer, until the account shows a change
+let tradeAt = 0; // when orders are next due; an earlier cycle on the schedule only checks the stops
 let warnedNoHistory = false;
 
 function flattenOrders(snap) {
@@ -98,7 +102,7 @@ async function cycle(reason) {
   const ctl = readControl();
   const started = Date.now();
   const stopEvents = [];
-  const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, stopSyncError: null, flattenResult: null, rows: [], orders: [], fills: [] };
+  const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, stopSyncError: null, unprotected: [], unsettled: [], flattenResult: null, rows: [], orders: [], fills: [] };
   try {
     // A failed signal fetch must not fail the cycle: stop upkeep, flatten and P&L do not need it.
     const [snap, sig] = await Promise.all([snapshot(info, creds.owner, markets), fetchSignal().then((s) => ({ s }), (e) => ({ err: e?.message ?? String(e) }))]);
@@ -151,6 +155,7 @@ async function cycle(reason) {
     else if (!ctl.flatten && snap.equity < MIN_EQUITY) out.skip = `equity $${snap.equity.toFixed(2)} below $${MIN_EQUITY}`;
     else if (ctl.paused && !ctl.flatten) out.skip = "paused";
     else if (!stored && !ctl.flatten) out.skip = "state cannot be saved";
+    else if (reason === "recheck" && !ctl.flatten) out.skip = "only checking the stops";
     else if (!out.orders.length) out.skip = "no orders needed";
 
     if (!out.skip && !ctl.live) out.skip = "dry-run (live is off)";
@@ -162,19 +167,26 @@ async function cycle(reason) {
     // Nothing between the orders and this point may throw, or a new position would wait for its stop.
     // A flatten takes the same path: stops are removed only from coins that are seen to be flat.
     const approved = me && me.validUntil > Date.now();
-    let positions = snap.positions, settled = true;
+    const readPositions = async () => (await snapshot(info, creds.owner, markets)).positions;
+    let positions = snap.positions, settled = true, read = true;
     if (out.fills.length && (sc.enabled || ctl.flatten)) {
-      ({ positions, settled } = await settlePositions({ read: async () => (await snapshot(info, creds.owner, markets)).positions, before: snap.positions, fills: out.fills }));
-      if (!settled) say("the account does not show every order yet; using its last reading", { kind: "error" });
+      ({ positions, settled, read } = await settlePositions({ read: readPositions, before: snap.positions, fills: out.fills }));
+      if (!settled) say(read ? "the account does not show every order yet; using its last reading" : "the account could not be read after the orders", { kind: "error" });
     }
     if (sc.enabled && approved) {
-      out.held = heldCoins(positions).length;
       const send = ctl.live || sc.whenNotLive;
-      try {
-        const res = await retry(() => syncStops({ info, exchange, owner: creds.owner, markets, book, positions, mids: snap.mids, sc, send, builder: cfg.builderFee ? X1_BUILDER : null }));
-        out.stops = res.rows;
-        for (const e of res.events) say(e.msg, e);
-      } catch (e) { out.stopSyncError = e.message ?? String(e); say(`stop check failed: ${out.stopSyncError}`, { kind: "error" }); }
+      const res = await keepStops({ positions: read ? positions : null, readPositions, onEvent: (e) => say(e.msg, e), save: saveBook,
+        info, exchange, owner: creds.owner, markets, book, mids: snap.mids, sc, send, builder: cfg.builderFee ? X1_BUILDER : null });
+      if (res.positions) positions = res.positions;
+      if (res.rows) out.stops = res.rows;
+      out.held = heldCoins(positions).length;
+      out.unprotected = unprotected(res.rows, snap.mids);
+      // Orders that the account does not show yet: their stops may be missing. Remembered over the rechecks.
+      if (reason !== "recheck") expecting = Object.fromEntries(out.fills.filter((f) => f.filled > 0 || f.unknown).map((f) => [f.coin, { szi: snap.positions[f.coin]?.szi ?? 0, filled: f.filled > 0 }]));
+      for (const [coin, x] of Object.entries(expecting)) if (book.blocks[coin] || (positions[coin]?.szi ?? 0) !== x.szi) delete expecting[coin];
+      out.unsettled = res.error ? [] : Object.keys(expecting).filter((c) => expecting[c].filled);
+      if (res.error) { out.stopSyncError = res.error; say(`stop check failed: ${res.error}`, { kind: "error" }); }
+      if (out.unprotected.length) say(`no stop on ${out.unprotected.map((b) => b.coin).join(", ")}`, { kind: "error" });
     } else if (ctl.flatten && !out.skip && approved) {
       try {
         const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: heldCoins(positions) });
@@ -219,7 +231,10 @@ async function cycle(reason) {
     say(`cycle error: ${out.error}`, { kind: "error" });
   }
   out.durationMs = Date.now() - started;
-  out.nextCycleAt = once ? null : Date.now() + cfg.intervalSec * 1000;
+  const doubt = out.stopSyncError || out.unprotected.length || Object.keys(expecting).length;
+  unsure = doubt || (out.error && unsure) ? unsure + 1 : 0;
+  if (reason !== "recheck") tradeAt = Date.now() + cfg.intervalSec * 1000;
+  out.nextCycleAt = once ? null : Math.min(tradeAt, Date.now() + nextDelay(cfg.intervalSec * 1000, unsure));
   const prev = state;
   state = { ...state, ...out, day: out.day ?? state.day, dayStart: out.dayStart ?? state.dayStart, pnl: out.pnl ?? state.pnl ?? null };
   stored = attempt("saving state", () => writeJson(PATHS.state, state)) && saveBook();
@@ -241,9 +256,9 @@ await cycle(once ? "once" : "startup");
 let holdUntil = 0;
 while (!once && !stopping) {
   await new Promise((r) => setTimeout(r, 1000));
-  const reason = cycleDue({ ctl: readControl(), now: Date.now(), nextCycleAt: state.nextCycleAt, holdUntil });
+  const reason = cycleDue({ ctl: readControl(), now: Date.now(), nextCycleAt: state.nextCycleAt, tradeAt, holdUntil });
   if (!reason) continue;
-  if (reason !== "schedule") attempt("clearing the request", () => updateControl({ runNow: false }));
+  if (reason === "flatten" || reason === "manual") attempt("clearing the request", () => updateControl({ runNow: false }));
   await cycle(reason);
   // A request that is still pending (the cycle failed, or the flag could not be cleared) waits 10s.
   const left = readControl();
