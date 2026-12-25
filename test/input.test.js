@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseSignal, MAX_CLOCK_SKEW_MS } from "../src/hl.js";
+import { parseSignal, fetchSignal, MAX_CLOCK_SKEW_MS } from "../src/hl.js";
 import { smoothSignal, targetRows, buildOrders, isHeld, holdStale, holdNoHistory, lastScores, withLastScores } from "../src/strategy.js";
 import { detectStopFills } from "../src/stops.js";
 import { heldAlerts } from "../src/alerts.js";
@@ -187,4 +187,32 @@ test("a feed without any history holds every coin, unless the raw score is what 
   // Raw score, but only one coin lacks history: its age is unknown.
   assert.deepEqual(prepare([bare[0], coin("ETH", -40)], 0).held, ["BTC"]);
   assert.equal(holdNoHistory(null, 12), null);
+});
+
+/** fetchSignal every intervalSec for an hour, from a feed that adds a point every 3 minutes. skewAt: ms the feed is ahead. */
+async function hour(intervalSec, skewAt) {
+  const real = { fetch: globalThis.fetch, now: Date.now }, got = [];
+  let t = now;
+  try {
+    Date.now = () => t;
+    globalThis.fetch = async () => {
+      const feed = t + skewAt(t - now), last = Math.floor(feed / (3 * MIN)) * 3 * MIN;
+      return { ok: true, json: async () => ({ now: feed, coins: [{ coin: "BTC", score: 60, history: [[last - 3 * MIN, 60], [last, 60]] }] }) };
+    };
+    for (; t <= now + 60 * MIN; t += intervalSec * 1000) got.push(await fetchSignal().then((s) => (s.held.length ? "held" : "ok"), (e) => (/feed's clock is/.test(e.message) ? "clock" : e.message)));
+  } finally { globalThis.fetch = real.fetch; Date.now = real.now; }
+  return got.filter((x, i) => x !== got[i - 1]);
+}
+
+test("a feed clock that is ahead gives one steady answer, and one change when it is put right", async () => {
+  for (const every of [60, 240, 300]) {
+    for (const min of [0, 1, 1.9]) assert.deepEqual(await hour(every, () => min * MIN), ["ok"], `${min} min, every ${every}s`);
+    for (const min of [2.1, 3, 4, 5, 10]) {
+      assert.deepEqual(await hour(every, () => min * MIN), ["clock"], `${min} min, every ${every}s`);
+      assert.deepEqual(await hour(every, (at) => (at < 30 * MIN ? min * MIN : 0)), ["clock", "ok"], `${min} min, then right`);
+    }
+    // Close to the limit, the time a request takes moves the difference to either side of it.
+    assert.deepEqual(await hour(every, (at) => 2 * MIN + (Math.round(at / 1000 / every) % 2 ? 5000 : -5000)), ["ok", "clock"]);
+    await hour(every, () => 0);
+  }
 });
