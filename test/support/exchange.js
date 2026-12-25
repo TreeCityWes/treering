@@ -6,9 +6,10 @@
 //   score: signal score of every coin, or [[ms, score], ...]; control: [[ms, patch of control.json], ...]; disk: [from, to] ms in which the data directory is full;
 //   lag: ms by which the account view trails; faults: [{ on, nth, times, act }]
 //   or [{ on, from, to, act }] in ms.
-// `on` is an info request type, or ORDER, PLACE (stops), CANCEL, SIGNAL. `nth` counts from 1. `act`:
+// `on` is an info request type, or ORDER, PLACE (stops), CANCEL, SIGNAL, TELEGRAM. `nth` counts from 1. `act`:
 //   lost (never arrives), unanswered (arrives, no reply), http500, crash (arrives, bot dies), or
-//   { reject: message, coin }.
+//   { reject: message, coin }. TELEGRAM takes no message with any of these, nor when it crashes; `only` limits
+//   the fault to messages with that text.
 // The world is kept in FAKE_DIR/world.json, so a second run continues it like a restart.
 import fs from "node:fs";
 import net from "node:net";
@@ -122,11 +123,18 @@ function exchange(action, reject) {
 const reply = (body, status = 200) => ({ ok: status < 400, status, statusText: "", headers: { get: () => "application/json" }, text: async () => JSON.stringify(body), json: async () => JSON.parse(JSON.stringify(body)), clone() { return this; } });
 globalThis.fetch = async (url, { body, signal } = {}) => {
   const u = String(url), q = body ? JSON.parse(body) : {}, at = () => w.now - START;
-  if (u.startsWith("https://api.telegram.org/")) { w.telegram.push([at(), q.text]); return reply({ ok: true }); }
-  const on = u === "https://api.hyperliquid.xyz/info" ? q.type : u === "https://api.hyperliquid.xyz/exchange" ? (q.action.type === "cancel" ? "CANCEL" : q.action.orders[0].t.trigger ? "PLACE" : "ORDER") : u.includes("/api/daytraders") ? "SIGNAL" : block(u)();
+  const on = u.startsWith("https://api.telegram.org/") ? "TELEGRAM" : u === "https://api.hyperliquid.xyz/info" ? q.type : u === "https://api.hyperliquid.xyz/exchange" ? (q.action.type === "cancel" ? "CANCEL" : q.action.orders[0].t.trigger ? "PLACE" : "ORDER") : u.includes("/api/daytraders") ? "SIGNAL" : block(u)();
   const n = seen[on] = (seen[on] ?? 0) + 1;
-  const act = (scenario.faults ?? []).find((f) => f.on === on && (f.from === undefined ? n >= f.nth && n < f.nth + (f.times ?? 1) : at() >= f.from && at() < f.to))?.act;
+  const act = (scenario.faults ?? []).find((f) => f.on === on && (!f.only || q.text.includes(f.only)) && (f.from === undefined ? n >= f.nth && n < f.nth + (f.times ?? 1) : at() >= f.from && at() < f.to))?.act;
   const noAnswer = () => new Promise((_, no) => signal?.addEventListener("abort", () => no(signal.reason)));
+  if (on === "TELEGRAM") {
+    (w.tries ??= []).push([at(), q.text]);
+    if (act === "lost") return noAnswer();
+    if (act === "crash") process.exit(1);
+    if (act) return reply({ ok: false, description: "refused" }, 500);
+    w.telegram.push([at(), q.text]);
+    return reply({ ok: true });
+  }
   await sleep(50);
   trigger();
   if (act === "lost") return noAnswer();

@@ -40,7 +40,7 @@ export async function settlePositions({ read, before, fills, tries = 6, delayMs 
 export const LOST_MS = 300_000;
 
 /** Is a flatten request too old to carry out, or of unknown age? What is open by now may not be what it was meant for. */
-export const flattenStale = (ctl, now) => !!ctl.flatten && !(Math.abs(now - ctl.flattenAt) < LOST_MS);
+export const flattenStale = (ctl, now) => !!ctl.flatten && !(typeof ctl.flattenAt === "number" && Math.abs(now - ctl.flattenAt) < LOST_MS);
 
 /** The orders still worth waiting for when the bot starts: those saved less than LOST_MS ago. */
 export const recentOrders = (saved, now) => Object.fromEntries(Object.entries(saved ?? {}).filter(([, x]) => Math.abs(now - x?.at) < LOST_MS));

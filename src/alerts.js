@@ -4,6 +4,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT, DATA_DIR } from "./config.js";
 import { readJson, writeJson } from "./control.js";
+import { LOST_MS } from "./orders.js";
 
 const ENV_FILE = process.env.TREERING_ALERTS_FILE ?? process.env.MOODRING_ALERTS_FILE ?? join(ROOT, ".env.alerts");
 export const ALERT_STATE = join(DATA_DIR, "alerts.json");
@@ -90,6 +91,35 @@ export function fillAlerts(A, out) {
   const told = A.fillFails >= 2;
   delete A.fillFails;
   return told ? ["✅ Stop-loss fills can be checked again"] : [];
+}
+
+/** A time as "2026-11-10 06:01 UTC", or null when it is missing or not a usable time. */
+const utc = (t) => (typeof t === "number" && t > 0 && Number.isFinite(+new Date(t)) ? `${new Date(t).toISOString().slice(0, 16).replace("T", " ")} UTC` : null);
+
+/**
+ * A dropped flatten request that still has to be reported, kept in control.json as `flattenDropped`:
+ * { asked, at: when it was dropped, earlier: `asked` of older ones not reported yet, later: what became of a newer request }.
+ */
+export const droppedRequest = (asked, at, before) => ({ asked: asked ?? null, at, earlier: before ? [...before.earlier, before.asked].slice(-5) : [] });
+
+/** The saved notice, or null when there is none or it is not usable. */
+export function savedDrop(x) {
+  if (!x || typeof x !== "object" || Array.isArray(x)) return null;
+  return { asked: x.asked ?? null, at: x.at ?? null, earlier: Array.isArray(x.earlier) ? x.earlier.slice(-5) : [], ...(typeof x.later === "string" ? { later: x.later } : {}) };
+}
+
+export const laterRequest = (msg, now) => `A newer request ended at ${utc(now)}: ${msg}.`;
+
+/** The report on it. It may go out much later, so it carries the times and says how things stand now. */
+export function droppedText(d, { paused, waiting = false }) {
+  const at = utc(d.at), asked = utc(d.asked);
+  return [
+    `flatten request dropped${at ? ` at ${at}` : ""}: ${asked ? `it was made at ${asked}, over ${LOST_MS / 60_000} minutes before` : "it is not known when it was made"}.`,
+    d.earlier.length ? `Dropped before that: ${d.earlier.map((t) => utc(t) ?? "one made at an unknown time").join(", ")}.` : "",
+    `Nothing more was closed for it, so positions may ${d.later ? "have stayed open" : "still be open"}.`,
+    d.later ?? "",
+    waiting ? "Another flatten request is waiting now." : `${paused ? "The bot is paused." : "The bot paused then, and has been resumed since."} Check the account, and request flatten again if you still want it.`,
+  ].filter(Boolean).join(" ");
 }
 
 /**

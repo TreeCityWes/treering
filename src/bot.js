@@ -11,9 +11,9 @@ import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money }
 import { initPaper, stepPaper, paperSummary, scoresFor, paperCoins, candleRange, paperHours, PAPER_VERSION } from "./paper.js";
 import { fetchPnl } from "./ledger.js";
 import { recordCycle } from "./history.js";
-import { settlePositions, flattenResult, heldCoins, cycleDue, nextDelay, expectOrders, dropSeen, dropUndone, holdOrders, overdue, recentOrders, flattenStale, LOST_MS } from "./orders.js";
+import { settlePositions, flattenResult, heldCoins, cycleDue, nextDelay, expectOrders, dropSeen, dropUndone, holdOrders, overdue, recentOrders, flattenStale } from "./orders.js";
 import { attempt } from "./control.js";
-import { stopAlerts, fillAlerts } from "./alerts.js";
+import { stopAlerts, fillAlerts, droppedRequest, savedDrop, laterRequest, droppedText } from "./alerts.js";
 import { keepStops, unprotected, openStops } from "./stops.js";
 
 const once = process.argv.includes("--once");
@@ -25,7 +25,13 @@ const cfg = loadConfig();
 const creds = loadCredentials();
 const network = creds.network ?? cfg.network;
 const { info, exchange, agent } = makeClients({ ...creds, network });
-const markets = await loadMarkets(info, ALL_MARKETS, { required: cfg.markets, onSkip: (coins) => say(`not on Hyperliquid any more, ignored because they are not traded: ${coins.join(", ")}`, { kind: "control" }) });
+let refused = false; // an old flatten request was reported, but could not be cleared yet
+let dropped = savedDrop(readControl().flattenDropped); // a dropped flatten request that Telegram has not accepted the report on
+let telling = null, tellAt = 0, untold = 0; // the report being sent, when to try again, failures in a row
+dropFlatten(readControl(), Date.now());
+tell();
+// Without the exchange the bot cannot start; the report still gets its chance.
+const markets = await loadMarkets(info, ALL_MARKETS, { required: cfg.markets, onSkip: (coins) => say(`not on Hyperliquid any more, ignored because they are not traded: ${coins.join(", ")}`, { kind: "control" }) }).catch(async (e) => { await telling; throw e; });
 let state = readState() ?? {};
 // Stop book: trail state, resting stop oids, re-entry blocks, orders the account has to show. Persisted across restarts.
 const book = { trail: {}, oids: {}, blocks: {}, ...readJson(PATHS.stops, {}) };
@@ -54,6 +60,38 @@ function dailySummary(prev, out) {
     out.paper && paper ? `Paper scoreboard since ${new Date(paper.startTs).toISOString().slice(0, 10)} (actual account ${money(out.equity - paper.startEquity, true)}):\n${out.paper.map((x) => `${x.label}: ${money(x.change, true)}`).join("\n")}` : null].filter(Boolean).join("\n");
 }
 
+/** Drop a flatten request that is too old. Returns the result to show, or null if there is nothing (new) to say. */
+function dropFlatten(ctl, now) {
+  if (!flattenStale(ctl, now)) { refused = false; return null; }
+  const d = refused ? null : droppedRequest(ctl.flattenAt, now, dropped);
+  // Without Telegram there is nobody to report to later: the log has it.
+  if (d && alertsOn()) dropped = d;
+  // One write, so that the request never disappears without the report being kept.
+  attempt("clearing the request", () => updateControl({ flatten: false, flattenAt: null, paused: true, ...(dropped || ctl.flattenDropped ? { flattenDropped: dropped } : {}) }));
+  refused = true;
+  if (!d) return null;
+  const msg = droppedText(d, { paused: true });
+  say(msg, { kind: "error" });
+  return { ok: false, dropped: true, msg };
+}
+
+function alertsOn() { try { return alertsEnabled(); } catch { return true; } }
+
+/** Report the dropped flatten request until Telegram accepts it: after 15s, 30s and so on up to every 5 minutes. Never waited for. */
+function tell() {
+  const wait = tellAt - Date.now();
+  if (!dropped || telling || (wait > 0 && wait <= 300_000) || !alertsOn()) return;
+  const d = dropped, ctl = readControl(), stale = flattenStale(ctl, Date.now());
+  telling = notify(`⚠️ ${droppedText(d, { paused: ctl.paused || stale, waiting: ctl.flatten && !stale })}`).catch(() => false).then((ok) => {
+    telling = null;
+    untold = ok ? 0 : untold + 1;
+    tellAt = ok ? 0 : Date.now() + nextDelay(300_000, untold);
+    if (!ok) return;
+    if (dropped === d) dropped = null; else dropped.earlier = []; // another one was dropped meanwhile
+    attempt("clearing the report", () => updateControl({ flattenDropped: dropped }));
+  });
+}
+
 async function alertsFor(prev, out, stopEvents) {
   if (!alertsEnabled()) return;
   const msgs = [];
@@ -74,7 +112,7 @@ async function alertsFor(prev, out, stopEvents) {
   }
   msgs.push(...stopAlerts(A, out, cfg.stops.enabled), ...fillAlerts(A, out));
   const fr = out.flattenResult;
-  if (fr && !fr.ok && !(fr.waiting && out.flattenRepeat)) msgs.push(`⚠️ ${fr.msg}`);
+  if (fr && !fr.ok && !fr.dropped && !(fr.waiting && out.flattenRepeat)) msgs.push(`⚠️ ${fr.msg}`);
   else if (fr?.ok && out.flattenRepeat) msgs.push(`✅ ${fr.msg}`);
   if (!stored && !A.storage) { A.storage = true; msgs.push("⚠️ The bot cannot save its state (is the disk full?). It sends no new orders until it can; stop-losses are still kept up to date."); }
   else if (stored && A.storage) { delete A.storage; msgs.push("✅ State is being saved again"); }
@@ -91,7 +129,6 @@ async function alertsFor(prev, out, stopEvents) {
 let stopping = false;
 let unsure = 0; // cycles in a row that could not confirm every stop
 let troubled = []; // coins those cycles were unsure about
-let refused = false; // an old flatten request was reported, but could not be cleared yet
 let unverified = state.unverified ?? null; // why the last stop check cannot be relied on; new positions wait for a good one
 let tradeAt = 0; // when orders are next due; an earlier cycle on the schedule only checks the stops
 let warnedNoHistory = false;
@@ -111,15 +148,9 @@ async function cycle(reason) {
   const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, stopSyncError: null, stopFillsError: null, unprotected: [], unsettled: [], flattenResult: null, flattenRepeat: ctl.flatten && !!state.flattenResult?.waiting, heldOrders: [], rows: [], orders: [], fills: [] };
   // A flatten counts from when it was asked for. Without a time it has just been seen, except when starting.
   if (ctl.flatten && !ctl.flattenAt && !["startup", "once"].includes(reason)) attempt("saving the request time", () => updateControl({ flattenAt: ctl.flattenAt = started }));
-  if (flattenStale(ctl, started)) {
-    ctl.flatten = out.flattenRepeat = false; ctl.paused = out.paused = true;
-    attempt("clearing the request", () => updateControl({ flatten: false, flattenAt: null, paused: true }));
-    if (!refused) {
-      out.flattenResult = { ok: false, msg: `flatten request dropped: ${ctl.flattenAt > 0 ? `it was made at ${new Date(ctl.flattenAt).toISOString().slice(0, 16).replace("T", " ")} UTC, over ${LOST_MS / 60_000} minutes ago` : "it is not known when it was made"}. Nothing more is closed for it; bot paused. Check the account, and request flatten again if you still want it` };
-      say(out.flattenResult.msg, { kind: "error" });
-    }
-    refused = true;
-  } else refused = false;
+  if (!dropped && ctl.flattenDropped) attempt("clearing the report", () => updateControl({ flattenDropped: null }));
+  out.flattenResult = dropFlatten(ctl, started);
+  if (flattenStale(ctl, started)) { ctl.flatten = out.flattenRepeat = false; ctl.paused = out.paused = true; }
   const trading = ctl.live && !ctl.flatten && !ctl.paused && reason !== "recheck";
   try {
     // Can the stops be read? Asked alongside the account, so that it is known before a position is opened.
@@ -275,7 +306,8 @@ async function cycle(reason) {
     } catch (e) { out.pnlError = e.message ?? String(e); out.pnl = state.pnl ? { ...state.pnl, stale: true } : null; }
     if (ctl.flatten) {
       out.flattenResult = flattenResult({ skip: out.skip, positions, markets, settled, expecting, now: Date.now(), repeat: out.flattenRepeat });
-      attempt("saving the pause", () => updateControl({ paused: true, ...(out.flattenResult.waiting ? { flatten: true } : { flatten: false, flattenAt: null }) })); out.paused = true;
+      if (dropped && !out.flattenResult.waiting) dropped.later = laterRequest(out.flattenResult.msg, Date.now());
+      attempt("saving the pause", () => updateControl({ paused: true, ...(out.flattenResult.waiting ? { flatten: true } : { flatten: false, flattenAt: null }), ...(dropped ? { flattenDropped: dropped } : {}) })); out.paused = true;
       say(out.flattenResult.msg, { kind: out.flattenResult.ok ? "control" : "error" });
     }
     say(`cycle: equity $${snap.equity.toFixed(2)}, ${out.orders.length} order(s)${out.skip ? `, not sent: ${out.skip}` : ", sent"}`, { kind: "cycle", equity: snap.equity, orders: out.orders.length, skip: out.skip, live: ctl.live });
@@ -298,6 +330,7 @@ async function cycle(reason) {
   state = { ...state, ...out, day: out.day ?? state.day, dayStart: out.dayStart ?? state.dayStart, pnl: out.pnl ?? state.pnl ?? null };
   stored = attempt("saving state", () => writeJson(PATHS.state, state)) && saveBook();
   try { recordCycle(out); } catch (e) { console.error(`history: ${e.message}`); }
+  tell();
   await alertsFor(prev, out, stopEvents).catch((e) => console.error(`alerts: ${e.message}`));
 }
 
@@ -315,6 +348,7 @@ await cycle(once ? "once" : "startup");
 let holdUntil = 0;
 while (!once && !stopping) {
   await new Promise((r) => setTimeout(r, 1000));
+  tell();
   const reason = cycleDue({ ctl: readControl(), now: Date.now(), nextCycleAt: state.nextCycleAt, tradeAt, holdUntil });
   if (!reason) continue;
   if (reason === "flatten" || reason === "manual") attempt("clearing the request", () => updateControl({ runNow: false }));
@@ -324,5 +358,6 @@ while (!once && !stopping) {
   holdUntil = left.flatten || left.runNow ? Date.now() + 10_000 : 0;
 }
 say("treering bot stopped", { kind: "stop" });
+await telling;
 if (!once) await notify("■ Treering bot stopped. Open positions keep their resting stop-losses.");
 attempt("saving state", () => writeJson(PATHS.state, { ...state, pid: null, nextCycleAt: null }));

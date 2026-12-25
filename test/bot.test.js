@@ -24,7 +24,7 @@ async function run(scenario, prev, down = 0) {
   // Nothing of the caller's environment or of the repo's own settings files gets through.
   const env = Object.fromEntries(["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
   Object.assign(env, { FAKE_DIR: dir, FAKE_AGENT: privateKeyToAccount(KEY).address, TREERING_DATA_DIR: dir, TREERING_CONFIG_FILE: at("config.json"), TREERING_ENV_FILE: at("none"), TREERING_ALERTS_FILE: at("none"),
-    X1_ACCOUNT_ADDRESS: `0x${"22".repeat(20)}`, X1_AGENT_PRIVATE_KEY: KEY, X1_NETWORK: "mainnet", TELEGRAM_BOT_TOKEN: "test", TELEGRAM_CHAT_ID: "test" });
+    X1_ACCOUNT_ADDRESS: `0x${"22".repeat(20)}`, X1_AGENT_PRIVATE_KEY: KEY, X1_NETWORK: "mainnet", ...(scenario.noTelegram ? {} : { TELEGRAM_BOT_TOKEN: "test", TELEGRAM_CHAT_ID: "test" }) });
   if (down) { const w = json("world.json"); w.now += down; writeFileSync(at("world.json"), JSON.stringify(w)); }
   let log = "";
   const child = spawn(process.execPath, ["--import", FAKE, BOT], { env, cwd: dir, timeout: 60_000 });
@@ -146,6 +146,104 @@ describe("the real cycle", { concurrency: 3 }, () => {
     const at = r.says(/flatten request dropped/);
     assert.ok(at.length === 1 && at[0] > 7 * MIN && at[0] < 7.5 * MIN, String(at));
     assert.deepEqual([Object.keys(r.pos), stopped(r), r.orders.length], [COINS, COINS, 1]);
+  });
+
+  // The report on a dropped flatten request, with Telegram away when it is dropped.
+  const AWAY = { ...DOWN, on: "TELEGRAM", act: "lost" }, NO_ACCOUNT = { ...DOWN, on: "clearinghouseState" };
+  const control = (r) => JSON.parse(readFileSync(join(r.dir, "control.json"), "utf8"));
+  const setControl = (r, patch) => writeFileSync(join(r.dir, "control.json"), JSON.stringify({ ...control(r), ...patch }));
+  const texts = (r, re) => r.telegram.map(([, m]) => m).filter((m) => re.test(m)), DROPPED = /flatten request dropped/;
+  const tried = (r) => (r.tries ?? []).filter(([, m]) => DROPPED.test(m)).map(([t]) => t);
+  const asked = { control: [[2 * MIN, { flatten: true }]] };
+
+  test("dropped while neither the exchange nor Telegram answers: told once Telegram is back, with the exchange still away", async () => {
+    const r = await run({ until: 40 * MIN, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN, to: 35 * MIN }, { ...AWAY, from: MIN, to: 20 * MIN }] });
+    const at = r.says(DROPPED);
+    assert.ok(at.length === 1 && at[0] >= 20 * MIN && at[0] < 25.5 * MIN, String(at));
+    assert.match(texts(r, DROPPED)[0], /made at 2026-11-10 06:02 UTC.*positions may still be open\. The bot is paused\./);
+    assert.ok(tried(r).length > 4 && tried(r).length < 12, String(tried(r)));
+    assert.deepEqual([control(r).flattenDropped, control(r).paused, Object.keys(r.pos), stopped(r), r.orders.length], [null, true, COINS, COINS, 1]);
+  });
+
+  test("dropped after a restart: the report outlives more restarts, and is told once", async () => {
+    let r = await run({ until: 3 * MIN, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN }] });
+    for (const until of [2 * MIN, 2000, MIN]) {
+      r = await run({ until, faults: [AWAY] }, r, 10 * MIN);
+      assert.deepEqual([control(r).flatten, control(r).paused, r.says(DROPPED)], [false, true, []]);
+    }
+    for (let i = 0; i < 2; i++) r = await run({ until: 6 * MIN }, r, MIN);
+    assert.equal(r.says(DROPPED).length, 1);
+    assert.deepEqual([Object.keys(r.pos), stopped(r), r.orders.length], [COINS, COINS, 1]);
+  });
+
+  test("the bot cannot start without the exchange: a request that is too old is still reported, once", async () => {
+    let r = await run({ until: 3 * MIN, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN }] });
+    const gone = { ...DOWN, on: "perpDexs" };
+    r = await run({ until: MIN, crash: true, faults: [gone, AWAY] }, r, 10 * MIN);
+    assert.deepEqual([r.says(DROPPED), control(r).flatten], [[], false]);
+    for (let i = 0; i < 2; i++) r = await run({ until: MIN, crash: true, faults: [gone] }, r, MIN);
+    assert.equal(r.says(DROPPED).length, 1);
+  });
+
+  test("the bot dies while reporting: the report is still there", async () => {
+    let r = await run({ until: 3 * MIN, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN }] });
+    r = await run({ until: MIN, crash: true, faults: [{ ...AWAY, act: "crash", only: "dropped" }] }, r, 10 * MIN);
+    r = await run({ until: MIN }, r, MIN);
+    assert.equal(r.says(DROPPED).length, 1);
+  });
+
+  test("a missing stop does not wait for the report", async () => {
+    const a = await run({ until: 3 * MIN, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN }] });
+    const world = JSON.parse(readFileSync(join(a.dir, "world.json"), "utf8"));
+    writeFileSync(join(a.dir, "world.json"), JSON.stringify({ ...world, open: [] }));
+    const r = await run({ until: MIN, faults: [{ ...AWAY, only: "dropped" }] }, a, 10 * MIN);
+    assert.ok(tried(r).length > 1 && r.sent.at(-1).on === "PLACE" && r.sent.at(-1).at - tried(r)[0] < 3000, JSON.stringify(r.sent));
+    assert.deepEqual([stopped(r), r.says(DROPPED)], [COINS, []]);
+  });
+
+  test("resumed, or flatten asked for again, before the report arrives: it says so", async () => {
+    const faults = [{ ...NO_ACCOUNT, from: MIN, to: 8 * MIN }, { ...AWAY, from: MIN, to: 20 * MIN }];
+    const a = await run({ until: 26 * MIN, control: [...asked.control, [12 * MIN, { paused: false }]], faults });
+    assert.match(texts(a, DROPPED)[0], /The bot paused then, and has been resumed since/);
+    const b = await run({ until: 26 * MIN, control: [...asked.control, [12 * MIN, { flatten: true }]], faults });
+    assert.match(texts(b, DROPPED)[0], /made at 2026-11-10 06:02 UTC.*may have stayed open\. A newer request ended at 2026-11-10 06:12 UTC: flatten done/);
+    assert.deepEqual([b.pos, texts(a, DROPPED).length, texts(b, DROPPED).length], [{}, 1, 1]);
+    // The second one gets too old as well: one report names both.
+    const c = await run({ until: 26 * MIN, control: [...asked.control, [9 * MIN, { flatten: true }]], faults: [{ ...faults[0], to: 1e9 }, faults[1]] });
+    assert.equal(texts(c, DROPPED).length, 1);
+    assert.match(texts(c, DROPPED)[0], /made at 2026-11-10 06:09 UTC.*Dropped before that: 2026-11-10 06:02 UTC/);
+  });
+
+  test("the disk is full while a request is dropped: told once, and the request is cleared later", async () => {
+    const r = await run({ until: 30 * MIN, ...asked, disk: [3 * MIN, 14 * MIN], faults: [{ ...NO_ACCOUNT, from: MIN, to: 8 * MIN }, { ...AWAY, from: MIN, to: 10 * MIN }] });
+    assert.equal(r.says(DROPPED).length, 1);
+    assert.deepEqual([control(r).flatten, control(r).flattenDropped ?? null, control(r).paused, Object.keys(r.pos)], [false, null, true, COINS]);
+  });
+
+  test("without Telegram nothing is kept or tried", async () => {
+    const r = await run({ until: 16 * MIN, noTelegram: true, ...asked, faults: [{ ...NO_ACCOUNT, from: MIN, to: 9 * MIN }] });
+    assert.deepEqual([r.tries, control(r).flattenDropped, control(r).flatten, control(r).paused], [undefined, undefined, false, true]);
+    assert.match(r.log, DROPPED);
+  });
+
+  test("odd values in the control file do not stop the bot", async () => {
+    let r = await run({ until: 3000 });
+    for (const flattenAt of [1e300, 9e15, -1, "x", [], {}, { toString: 1 }]) {
+      setControl(r, { flatten: true, flattenAt, paused: false });
+      const n = r.says(DROPPED).length;
+      r = await run({ until: 3000 }, r, MIN);
+      assert.equal(r.says(DROPPED).length, n + 1);
+      assert.match(texts(r, DROPPED).at(-1), /not known when it was made/);
+    }
+    for (const flattenDropped of ["x", 5, [], [1]]) {
+      setControl(r, { flattenDropped });
+      const n = r.telegram.filter(([, m]) => DROPPED.test(m)).length;
+      r = await run({ until: 3000 }, r, MIN);
+      assert.deepEqual([texts(r, DROPPED).length, control(r).flattenDropped], [n, null]);
+    }
+    setControl(r, { flattenDropped: { asked: 1e300, at: { toString: 1 }, earlier: "x", later: 7 } });
+    r = await run({ until: 3000 }, r, MIN);
+    assert.match(texts(r, DROPPED).at(-1), /flatten request dropped: it is not known when it was made\. Nothing more/);
   });
 
   test("restarted, or dead and restarted, before the account shows an order: it is not sent again", async () => {
