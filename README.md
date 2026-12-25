@@ -56,6 +56,16 @@ X1_NETWORK=mainnet
 
 The account is the one that holds the funds; the key is the trading-only API wallet's. `X1_NETWORK` is `mainnet` (the default) or `testnet`; the bot refuses to start on anything else. Put nothing after a value on its line, comments included.
 
+Before a first start or an update, check that the bot can use the live feed. This makes one public request and needs no key; `held` should be an empty list:
+
+```bash
+node --input-type=module -e '
+import { fetchSignal } from "./src/hl.js";
+const s = await fetchSignal();
+console.log(s.coins.length, "coins, held:", s.held);
+for (const c of s.coins) if (c.points.length) console.log(c.coin, Math.round((Date.now() - c.points.at(-1)[0]) / 60000), "min old");'
+```
+
 Optional `config.json` (defaults shown):
 
 ```json

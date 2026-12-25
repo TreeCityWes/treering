@@ -58,7 +58,7 @@ const inRange = (h, now) => h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null ||
  */
 export function parseSignal(data, now = Date.now()) {
   if (!Array.isArray(data?.coins) || !data.coins.length) throw new Error("Signal API returned no coins");
-  let dataTs = 0;
+  let dataTs = 0, ahead = 0;
   const held = [], points = (c) => (Array.isArray(c.history) ? c.history.filter(isPoint) : []);
   const coins = data.coins
     .filter((c) => {
@@ -78,10 +78,13 @@ export function parseSignal(data, now = Date.now()) {
         // [timestamp, score] pairs over the last ~24h, for smoothing (see smoothSignal).
         points: hist.filter((h) => Number.isFinite(h[0]) && Number.isFinite(h[1])) };
     });
-  if (!coins.length) throw new Error("Signal API returned no usable coins");
   const clock = data.ts ?? data.timestamp ?? data.now;
+  // Nothing usable because of the time alone: most likely one of the two clocks is wrong.
+  for (const t of [clock, ...data.coins.flatMap((c) => (c ? points(c).map((h) => h[0]) : []))]) if (Number.isFinite(t)) ahead = Math.max(ahead, t - now);
+  const clockWrong = () => { if (ahead > MAX_CLOCK_SKEW_MS) throw new Error(`the feed's clock is ${Math.round(ahead / 60_000)} min ahead of this server's; check the server's time`); };
+  if (!coins.length) { clockWrong(); throw new Error("Signal API returned no usable coins"); }
   const serverNow = Number.isFinite(clock) && clock > 0 && clock <= now + MAX_CLOCK_SKEW_MS ? clock : null;
-  if (!dataTs && !serverNow) throw new Error("Signal API returned no usable timestamp");
+  if (!dataTs && !serverNow) { clockWrong(); throw new Error("Signal API returned no usable timestamp"); }
   return { coins, held, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
 }
 

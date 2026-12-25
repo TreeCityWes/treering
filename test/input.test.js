@@ -76,7 +76,13 @@ test("a payload with nothing usable throws, so the bot treats the signal as unav
   assert.throws(() => parseSignal({ now, coins: [null, {}] }, now), /no usable coins/);
   assert.throws(() => parseSignal({ now, coins: [coin("BTC", 500)] }, now), /no usable coins/);
   assert.throws(() => parseSignal({ coins: [{ coin: "BTC", score: 5 }] }, now), /no usable timestamp/);
-  assert.throws(() => parseSignal({ now: now + 10 * MIN, coins: [{ coin: "BTC", score: 5 }] }, now), /no usable timestamp/);
+});
+
+test("a feed clock that is ahead gets its own message", () => {
+  const shifted = (by) => ({ now: now + by, coins: [coin("BTC", 60, points(60).map(([t, s]) => [t + by, s])), coin("ETH", -40, points(-40).map(([t, s]) => [t + by, s]))] });
+  assert.throws(() => parseSignal(shifted(10 * MIN), now), /feed's clock is 10 min ahead of this server's/);
+  assert.throws(() => parseSignal({ now: now + 10 * MIN, coins: [{ coin: "BTC", score: 5 }] }, now), /feed's clock is 10 min ahead/);
+  assert.deepEqual(parseSignal(shifted(MAX_CLOCK_SKEW_MS), now).held, []);
 });
 
 test("sizing treats an out-of-range score as unknown wherever it came from", () => {
