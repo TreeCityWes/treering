@@ -36,29 +36,48 @@ export async function loadMarkets(info, coins) {
   return out;
 }
 
+// Clock difference allowed between the feed and this machine before a reading counts as future-dated.
+export const MAX_CLOCK_SKEW_MS = 120_000;
+const validScore = (s) => Number.isFinite(s) && Math.abs(s) <= 100;
+// A history entry is [time, score]; a null score means "no reading then".
+const validPoint = (h, now) => Array.isArray(h) && Number.isFinite(h[0]) && h[0] > 0 && h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null || validScore(h[1]));
+
 /**
  * Shape the signal payload. `timestamp` is when the scores were last computed: the newest point in
  * the per-coin history, which the API appends about every 3 minutes. The payload's `now` is only
  * the server clock at request time, so it would look fresh even if the feed had frozen; it is the
  * fallback (`timestampFrom: "server"`) when the payload carries no history.
+ *
+ * The score and every history point are checked, because decisions use the average of the history.
+ * A coin with any invalid value is left out and listed in `held`: its position is held and its
+ * re-entry block stays, since nothing is known about it. A payload with no usable coin or no usable
+ * time throws, which the bot treats as "signal unavailable".
  */
-export function parseSignal(data) {
-  if (!Array.isArray(data?.coins)) throw new Error("Signal API returned no coins");
+export function parseSignal(data, now = Date.now()) {
+  if (!Array.isArray(data?.coins) || !data.coins.length) throw new Error("Signal API returned no coins");
   let dataTs = 0;
+  const held = [];
   const coins = data.coins
-    .filter((c) => c && typeof c.coin === "string" && (c.score === null || (Number.isFinite(c.score) && Math.abs(c.score) <= 100)))
+    .filter((c) => {
+      if (!c || typeof c.coin !== "string") return false;
+      const ok = (c.score === null || validScore(c.score)) && (!Array.isArray(c.history) || c.history.every((h) => validPoint(h, now)));
+      if (!ok) held.push(c.coin);
+      return ok;
+    })
     .map((c) => {
-      const hist = Array.isArray(c.history) ? c.history.filter((h) => Array.isArray(h)) : [];
-      for (const h of hist) if (Number.isFinite(h[0]) && h[0] > dataTs) dataTs = h[0];
+      const hist = Array.isArray(c.history) ? c.history : [];
+      for (const h of hist) if (h[0] > dataTs) dataTs = h[0];
       return { coin: c.coin, score: c.score, label: c.label, tradersLong: c.tradersLong, tradersShort: c.tradersShort,
         posScore: c.posScore, flowScore: c.flowScore, pctLong: c.pctLong, net: c.net, flow1h: c.flow1h, flow24h: c.flow24h, vol24h: c.vol24h, dominantShare: c.dominant?.share,
         history: hist.map((h) => h[1]).filter(Number.isFinite),
         // [timestamp, score] pairs over the last ~24h, for smoothing (see smoothSignal).
         points: hist.filter((h) => Number.isFinite(h[0]) && Number.isFinite(h[1])) };
     });
-  const now = data.ts ?? data.timestamp ?? data.now;
-  const serverNow = typeof now === "number" ? now : null;
-  return { coins, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
+  if (!coins.length) throw new Error("Signal API returned no usable coins");
+  const clock = data.ts ?? data.timestamp ?? data.now;
+  const serverNow = Number.isFinite(clock) && clock > 0 && clock <= now + MAX_CLOCK_SKEW_MS ? clock : null;
+  if (!dataTs && !serverNow) throw new Error("Signal API returned no usable timestamp");
+  return { coins, held, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
 }
 
 export async function fetchSignal() {

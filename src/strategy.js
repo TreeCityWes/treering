@@ -8,6 +8,19 @@ export function findScore(signal, coin) {
   return entry ? { score: entry.score ?? null, label: entry.label } : { score: null };
 }
 
+/** Is this coin's reading unusable (see parseSignal)? Then its position and re-entry block stay as they are. */
+export const isHeld = (signal, coin) => !!signal?.held?.some((c) => c === coin || c === coin.split(":").at(-1));
+
+/**
+ * Last valid score per coin (as traded on, so averaged), and a signal that uses it for held coins. A
+ * stop that fills while a coin is held is then recorded against its real score, not a placeholder.
+ */
+export const lastScores = (prev, signal) => ({ ...prev, ...Object.fromEntries((signal?.coins ?? []).map((c) => [c.coin, c.score ?? null])) });
+export function withLastScores(signal, held, last = {}) {
+  const extra = (held ?? []).map((coin) => ({ coin, score: last[coin] ?? last[coin.split(":").at(-1)] ?? null })).filter((c) => c.score !== null);
+  return extra.length ? { ...signal, coins: [...signal.coins.filter((c) => !extra.some((x) => x.coin === c.coin)), ...extra] } : signal;
+}
+
 /**
  * The signal with each coin's score replaced by its average over the last `hours` (from the
  * ~24h of 3-minute points the API returns), rounded to 0.1. The reading's own score is kept as
@@ -39,7 +52,9 @@ export function smoothSignal(signal, hours) {
 export function targetRows({ equity, cfg, signal, current, killed = false }) {
   const perCoin = cfg.markets.length ? (equity * cfg.leverage) / cfg.markets.length : 0;
   return cfg.markets.map((coin) => {
-    const { score, label } = findScore(signal, coin);
+    const { score: s, label } = findScore(signal, coin);
+    // Scores run from -100 to 100. Anything else, or a coin marked held, is unknown: keep the position.
+    const score = !isHeld(signal, coin) && Math.abs(s) <= 100 ? s : null;
     const cur = current[coin] ?? 0;
     const weakFlip = !killed && score !== null && Math.abs(score) >= DEADBAND && cur !== 0
       && Math.sign(score) !== Math.sign(cur) && Math.abs(score) < (cfg.flipMinScore ?? 0);

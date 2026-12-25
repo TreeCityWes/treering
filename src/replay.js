@@ -143,7 +143,7 @@ export function simulate(records, variant = {}, candles = null) {
       });
     }
     if (Array.isArray(r.signal)) for (const [c, b] of Object.entries(book.blocks)) {
-      if (releaseReason(b, coins.find((s) => s.coin === c)?.score ?? null, stopsFor(c))) delete book.blocks[c];
+      if (!r.signalHeld?.includes(c) && releaseReason(b, coins.find((s) => s.coin === c)?.score ?? null, stopsFor(c))) delete book.blocks[c];
     }
 
     // 3. Equity, daily loss stop, drawdown pause.
@@ -161,7 +161,7 @@ export function simulate(records, variant = {}, candles = null) {
     if (fresh && !paused && r.live !== false && r.paused !== true && due && equity >= 15) {
       lastDecision = r.ts;
       const current = Object.fromEntries(cfg.markets.map((c) => [c, pos[c] && mids[c] > 0 ? pos[c].szi * mids[c] : 0]));
-      const rows = targetRows({ equity, cfg, signal: { coins }, current, killed });
+      const rows = targetRows({ equity, cfg, signal: { coins, held: r.signalHeld }, current, killed });
       for (const row of rows) if (book.blocks[row.coin]) Object.assign(row, { target: row.current, gap: 0, actions: ["BLOCKED"] });
       const markets = Object.fromEntries(cfg.markets.filter((c) => mids[c] > 0).map((c) => [c, { asset: 0, szDecimals: szDecimals(c, mids[c]) }]));
       const orders = buildOrders(rows, { markets, mids, positions: pos, slippage: cfg.slippage, minOrderUsd: cfg.minOrderUsd });

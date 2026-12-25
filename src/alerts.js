@@ -63,4 +63,13 @@ export function errorAlerts(A, out) {
   return msgs;
 }
 
+/** One message when coins start being held for unusable signal data, one when all are fine again. Mutates A. */
+export function heldAlerts(A, held) {
+  const now = [...held].sort().join(", ");
+  if (now === (A.signalHeld ?? "")) return [];
+  if (now) { A.signalHeld = now; return [`⚠️ Unusable signal data for ${now}. Those positions are held and keep their stop-losses until the data is valid again.`]; }
+  delete A.signalHeld;
+  return ["✅ Signal data is valid again for every coin"];
+}
+
 export const money = (n, sign = false) => (n == null || !Number.isFinite(n) ? "—" : `${n < 0 ? "-" : sign && n > 0 ? "+" : ""}$${Math.abs(n).toFixed(2)}`);

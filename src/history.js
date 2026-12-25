@@ -17,7 +17,7 @@ export function historyRecord(out) {
     pnl: out.pnl ? { total: r(out.pnl.total, 4), realized: r(out.pnl.realized, 4), fees: r(out.pnl.fees, 4), funding: r(out.pnl.funding, 4), upnl: r(out.pnl.upnl, 4), residual: r(out.pnl.residual, 4), ...(out.pnlError ? { error: out.pnlError } : {}), ...(out.pnl.stale ? { stale: true } : {}) } : null,
     signalTs: out.signal?.timestamp ?? null, ...(out.signalError ? { signalError: out.signalError } : {}),
     peakEquity: r(out.peakEquity, 4), ...(out.drawdownStop ? { drawdownStop: out.drawdownStop } : {}),
-    signal: out.signal?.coins ?? null,
+    signal: out.signal?.coins ?? null, ...(out.signalHeld?.length ? { signalHeld: out.signalHeld } : {}),
     // Traded markets plus every other coin in the signal, so untraded markets can be backtested too.
     mids: out.mids ? { ...(out.signalMids ?? {}), ...Object.fromEntries(out.cfg.markets.filter((c) => out.mids[c] != null).map((c) => [c, Number(out.mids[c])])) } : null,
     positions: out.positions ? Object.fromEntries(Object.entries(out.positions).filter(([, p]) => p.szi).map(([c, p]) => [c, { szi: p.szi, entryPx: p.entryPx, upnl: r(p.upnl, 4), value: r(p.value, 4) }])) : null,

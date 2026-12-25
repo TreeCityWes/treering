@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseSignal, MAX_CLOCK_SKEW_MS } from "../src/hl.js";
+import { smoothSignal, targetRows, buildOrders, isHeld, lastScores, withLastScores } from "../src/strategy.js";
+import { detectStopFills } from "../src/stops.js";
+import { heldAlerts } from "../src/alerts.js";
+import { initPaper, stepPaper } from "../src/paper.js";
+
+const now = 1_794_000_600_000, MIN = 60_000;
+const cfg = { leverage: 2, minOrderUsd: 10, markets: ["BTC", "ETH"], flipMinScore: 25, rebalance: { resize: false } };
+const markets = { BTC: { asset: 0, szDecimals: 5 }, ETH: { asset: 1, szDecimals: 4 } }, mids = { BTC: 80000, ETH: 2400 };
+const points = (score, n = 240) => Array.from({ length: n }, (_, i) => [now - (n - i) * 3 * MIN, score]);
+const coin = (name, score, history = points(score)) => ({ coin: name, score, history });
+/** What the bot would do with a payload: the plan and the orders. */
+const decide = (coins, current = {}, positions = {}) => {
+  const signal = smoothSignal(parseSignal({ now, coins }, now), 12);
+  const rows = targetRows({ equity: 100, cfg, signal, current });
+  return { signal, rows, orders: buildOrders(rows, { markets, mids, positions, slippage: 0.01, minOrderUsd: 10 }) };
+};
+const withPoint = (score, p, at = 100) => coin("BTC", score, points(score).map((x, i) => (i === at ? p : x)));
+
+test("valid data: every coin is used and none is held", () => {
+  const d = decide([coin("BTC", 60), coin("ETH", -40)]);
+  assert.deepEqual(d.signal.held, []);
+  assert.deepEqual(d.orders.map((o) => `${o.tag} ${o.coin}`), ["OPEN BTC", "OPEN ETH"]);
+});
+
+test("a coin with an invalid history point is held: no open, flip or close, and other coins carry on", () => {
+  const t = now - 300 * MIN;
+  for (const p of [[t, 1e6], [t, -1e6], [t, 100.01], [t, -100.01], [t, "50"], [t], [null, 50], ["x", 50], [0, 50], null, "x", {}, [now + MAX_CLOCK_SKEW_MS + 1, 50]]) {
+    const what = JSON.stringify(p), eth = coin("ETH", -40);
+    const flat = decide([withPoint(60, p), eth]);
+    assert.deepEqual(flat.signal.held, ["BTC"], what);
+    assert.deepEqual(flat.orders.map((o) => o.coin), ["ETH"], what);
+    // Holding a short while the valid points say long, strongly enough to flip: still held.
+    const short = decide([withPoint(60, p), eth], { BTC: -30 }, { BTC: { szi: -0.000375 } });
+    assert.deepEqual(short.rows[0].actions, ["HOLD"], what);
+    assert.equal(short.rows[0].target, -30, what);
+    assert.deepEqual(short.orders.map((o) => o.coin), ["ETH"], what);
+  }
+});
+
+test("boundary values are valid: ±100, a null reading, and a time at the skew limit", () => {
+  const t = now - 300 * MIN;
+  for (const p of [[t, 100], [t, -100], [t, 0], [t, null], [now + MAX_CLOCK_SKEW_MS, 50]]) assert.deepEqual(decide([withPoint(60, p)]).signal.held, [], JSON.stringify(p));
+  assert.equal(decide([coin("BTC", 100)]).rows[0].target, 100); // 100 × 2 ÷ 2 markets: the most one coin can get
+  assert.equal(decide([coin("BTC", -100)]).rows[0].target, -100);
+});
+
+test("an invalid current score holds the coin", () => {
+  for (const s of [100.01, -101, "60", undefined, NaN]) {
+    const d = decide([coin("BTC", s, points(60)), coin("ETH", -40)]);
+    assert.deepEqual(d.signal.held, ["BTC"], String(s));
+    assert.deepEqual(d.rows[0].actions, ["SKIP"]);
+  }
+});
+
+test("a held coin does not make the reading look fresh", () => {
+  const old = coin("ETH", 40, [[now - 60 * MIN, 40]]);
+  assert.equal(parseSignal({ now, coins: [withPoint(60, [now, 999]), old] }, now).timestamp, now - 60 * MIN);
+});
+
+test("a payload with nothing usable throws, so the bot treats the signal as unavailable", () => {
+  assert.throws(() => parseSignal({ now, coins: [] }, now), /no coins/);
+  assert.throws(() => parseSignal({ now, coins: [null, {}] }, now), /no usable coins/);
+  assert.throws(() => parseSignal({ now, coins: [coin("BTC", 500)] }, now), /no usable coins/);
+  assert.throws(() => parseSignal({ coins: [{ coin: "BTC", score: 5 }] }, now), /no usable timestamp/);
+  assert.throws(() => parseSignal({ now: now + 10 * MIN, coins: [{ coin: "BTC", score: 5 }] }, now), /no usable timestamp/);
+});
+
+test("sizing treats an out-of-range score as unknown wherever it came from", () => {
+  for (const score of [100.01, -4000, NaN, Infinity]) {
+    const [r] = targetRows({ equity: 100, cfg, signal: { coins: [{ coin: "BTC", score }] }, current: { BTC: 20 }, killed: false });
+    assert.deepEqual([r.actions[0], r.target], ["HOLD", 20]);
+  }
+});
+
+const sc = { reentryWeightChange: 0.25 };
+test("a held coin keeps its re-entry block, and its stop is recorded against the last valid score", async () => {
+  const good = smoothSignal(parseSignal({ now, coins: [coin("BTC", 60), coin("ETH", 5)] }, now), 12);
+  const last = lastScores({}, good);
+  const bad = parseSignal({ now, coins: [withPoint(60, [now, 999]), coin("ETH", 5)] }, now);
+  const book = { trail: { BTC: { side: 1 } }, oids: { BTC: 7 }, blocks: {}, lastCheck: 0 };
+  const info = { userFillsByTime: async () => [{ oid: 7, time: 1, px: "1", sz: "1", closedPnl: "0" }] };
+  const run = (signal) => detectStopFills({ info, owner: "0x0", book, positions: {}, signal, sc, now });
+  await run(withLastScores(bad, bad.held, last));
+  assert.equal(book.blocks.BTC.weight, 0.6);
+  await run(bad);
+  assert.ok(book.blocks.BTC);
+  // Valid again at the same score: still blocked, so nothing reopens because of the bad reading.
+  await run(good);
+  assert.ok(book.blocks.BTC);
+});
+
+test("the paper scoreboard keeps blocks on held coins too", () => {
+  const V = [{ id: "live", label: "live" }], c = { ...cfg, smoothHours: 0, stops: { enabled: true, stopLossPct: 0.1, trailArmPct: 0.1, trailPct: 0.1, reentryWeightChange: 0.25 } };
+  const p = initPaper({ ts: 0, equity: 100, positions: {}, mids, trail: {}, scores: { BTC: 60, ETH: 0 }, variants: V });
+  p.variants.live.blocks.BTC = { side: 1, weight: 0.6 };
+  stepPaper(p, { ts: 1, mids, scores: { BTC: null, ETH: 0 }, held: ["BTC"], cfg: c, variants: V });
+  assert.ok(p.variants.live.blocks.BTC);
+  assert.equal(p.variants.live.last.BTC, 60);
+});
+
+test("isHeld matches a dex market by its bare name; alerts fire on changes only", () => {
+  assert.ok(isHeld({ held: ["GOLD"] }, "xyz:GOLD"));
+  assert.ok(!isHeld({ held: ["GOLD"] }, "BTC"));
+  assert.ok(!isHeld({ coins: [] }, "BTC"));
+  const A = {};
+  assert.deepEqual(heldAlerts(A, []), []);
+  assert.match(heldAlerts(A, ["ETH", "BTC"])[0], /BTC, ETH/);
+  assert.deepEqual(heldAlerts(A, ["BTC", "ETH"]), []);
+  assert.match(heldAlerts(A, [])[0], /valid again/);
+});
