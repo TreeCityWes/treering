@@ -10,25 +10,41 @@ LOG=/var/log/treering-deploy
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 [ -d "$APP/.git" ] || git clone --quiet "$REPO" "$APP"
 cd "$APP"
-prev="$(git rev-parse HEAD)"
+saved="$APP/.git/node_modules.prev" # the previous version's packages, kept during a deploy
+saved_commit="$saved.commit"        # and its commit; this file exists until the deploy is complete
+# If an earlier deploy was killed, the version to go back to is the one from before it, not HEAD.
+prev="$(git rev-parse --verify --quiet "$(cat "$saved_commit" 2>/dev/null)^{commit}" || git rev-parse HEAD)"
 git fetch --quiet origin
 install -d -m 0700 "$LOG"
 # Keep the installed packages aside: going back must work without the npm registry. A copy left behind
 # by a deploy that was killed is the last complete one, so it is kept.
-saved="$APP/.git/node_modules.prev"
-if [ ! -d "$saved" ] && [ -d node_modules ]; then mv node_modules "$saved"; fi
+if [ ! -f "$saved_commit" ]; then rm -rf "$saved"; echo "$prev" >"$saved_commit.tmp"; mv "$saved_commit.tmp" "$saved_commit"; fi
+# Every step runs even if another fails, or if the terminal is gone and nothing can be printed.
 go_back() {
-  trap - INT TERM HUP
-  echo "$1; going back to $prev, bot not restarted" >&2
-  git checkout --quiet --detach "$prev"
-  if [ -d "$saved" ]; then rm -rf node_modules; mv "$saved" node_modules; fi
+  set +e
+  trap '' INT TERM HUP PIPE
+  if [ -d "$saved" ]; then
+    rm -rf "$saved.bad"
+    [ ! -e node_modules ] || mv node_modules "$saved.bad"
+    mv "$saved" node_modules
+    rm -rf "$saved.bad"
+  fi
+  # The second try is for files left half-changed by a deploy that was killed.
+  if git checkout --quiet --detach "$prev" 2>/dev/null || git checkout --quiet --force --detach "$prev"; then
+    rm -f "$saved_commit"
+    echo "$1; went back to $prev, bot not restarted" >&2
+  else
+    echo "$1; could NOT go back to $prev: check $APP before the bot restarts" >&2
+  fi
   exit 1
 }
-trap 'go_back "interrupted"' INT TERM HUP
+trap 'go_back "interrupted"' INT TERM HUP PIPE
+if [ ! -d "$saved" ] && [ -d node_modules ]; then mv node_modules "$saved"; fi
 git checkout --quiet --detach "$REF" || go_back "could not check out $REF"
 /usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit >"$LOG/npm.log" 2>&1 || go_back "npm ci failed (see $LOG/npm.log)"
 /usr/bin/node --test "test/*.test.js" >"$LOG/tests.log" 2>&1 || go_back "tests failed (see $LOG/tests.log)"
-trap - INT TERM HUP
+trap - INT TERM HUP PIPE
+rm -f "$saved_commit"
 rm -rf "$saved"
 echo "deployed $(git rev-parse --short HEAD) (was $(git rev-parse --short "$prev"))"
 systemctl is-enabled --quiet treering.service 2>/dev/null || { echo "treering.service is not enabled; not restarting"; exit 0; }
