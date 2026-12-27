@@ -17,7 +17,12 @@ export const isHeld = (signal, coin) => !!signal?.held?.some((c) => c === coin |
  */
 export function holdStale(signal, maxAgeSec, now = Date.now()) {
   if (!signal) return signal;
-  const old = signal.coins.filter((c) => c.ts && (now - c.ts) / 1000 > maxAgeSec).map((c) => c.coin);
+  const old = signal.coins.filter((c) => {
+    if (!c.ts) return false; // holdNoHistory handles feeds without timestamps.
+    // Null observations can advance the feed clock without supplying a score.
+    const newest = c.points?.reduce((t, [at]) => Math.max(t, at), 0) ?? c.ts;
+    return !newest || now - newest > maxAgeSec * 1000;
+  }).map((c) => c.coin);
   return old.length ? { ...signal, coins: signal.coins.filter((c) => !old.includes(c.coin)), held: [...(signal.held ?? []), ...old] } : signal;
 }
 

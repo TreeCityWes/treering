@@ -158,6 +158,18 @@ test("a coin whose own reading is old is held while current coins trade", () => 
 const prepare = (coins, hours = 12) => smoothSignal(holdNoHistory(holdStale(parseSignal({ now, coins }, now), 600, now), hours), hours);
 const actions = (signal, current = {}) => targetRows({ equity: 100, cfg, signal, current }).map((r) => r.actions[0]);
 
+test("null observations cannot refresh an old numeric score or unlock a reversal", () => {
+  const btc = (age) => coin("BTC", 42, [[now, null], [now - age, -80]]);
+  const eth = coin("ETH", -40);
+  for (const age of [11 * 60 * MIN, 10 * MIN + 1]) {
+    const signal = prepare([btc(age), eth]);
+    assert.deepEqual(signal.held, ["BTC"]);
+    assert.deepEqual(actions(signal, { BTC: 30 }), ["HOLD", "OPEN"]);
+  }
+  assert.deepEqual(prepare([btc(10 * MIN), eth]).held, []);
+  assert.deepEqual(prepare([coin("BTC", 42, [[now, null]]), eth], 0).held, ["BTC"]);
+});
+
 test("a coin with no usable history is held, with its re-entry block, while the others trade", async () => {
   const t = now - 60 * MIN, eth = coin("ETH", -40);
   const isoTimes = points(60).map(([x, s]) => [new Date(x).toISOString(), s]);
