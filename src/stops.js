@@ -147,6 +147,9 @@ export async function syncStops({ info, exchange, owner, markets, book, position
   let failed = false, unknown = false;
   const open = await openStops({ info, owner, markets });
   const cancels = [], places = [];
+  const permitted = typeof send === "function" ? send : () => send;
+  const enabled = permitted();
+  for (const coin of Object.keys(placed)) if (!positions[coin]?.szi) delete placed[coin];
 
   for (const [coin, p] of Object.entries(positions)) {
     const m = markets[coin];
@@ -171,13 +174,13 @@ export async function syncStops({ info, exchange, owner, markets, book, position
     else setOid(book, coin, match.oid);
     book.trail[coin] = { ...plan, stopPx: Number(want.t.trigger.triggerPx) };
     const dist = mids[coin] > 0 ? Math.abs(plan.stopPx / mids[coin] - 1) : null;
-    rows.push({ coin, side, size, entry: p.entryPx, stopPx: Number(want.t.trigger.triggerPx), armed: plan.armed, best: plan.best, distPct: dist, status: match ? "resting" : send ? "placing" : "planned" });
+    rows.push({ coin, side, size, entry: p.entryPx, stopPx: Number(want.t.trigger.triggerPx), armed: plan.armed, best: plan.best, distPct: dist, status: match ? "resting" : enabled ? "placing" : "planned" });
   }
   // Stops left on coins we no longer hold.
   for (const o of open) if (!book.expecting?.[o.coin] && (positions[o.coin]?.szi ?? 0) === 0 && markets[o.coin]) cancels.push({ coin: o.coin, a: markets[o.coin].asset, o: o.oid });
   for (const coin of Object.keys(book.trail)) if (!book.expecting?.[coin] && (positions[coin]?.szi ?? 0) === 0) { delete book.trail[coin]; setOid(book, coin, null); }
 
-  if (!send) return { rows, events, cancels: cancels.length, places: places.length };
+  if (!enabled) return { rows, events, cancels: cancels.length, places: places.length };
   if (places.length) {
     const before = { ...book.pending }, at = Date.now();
     book.pending ??= {};
@@ -212,7 +215,9 @@ export async function syncStops({ info, exchange, owner, markets, book, position
       events.push({ kind: "error", msg: `stop placement failed: ${e.message}` });
     }
   }
-  if (cancels.length) {
+  if (cancels.length && permitted()) {
+    // Even a timed-out cancellation may have reached the exchange.
+    for (const { coin, o } of cancels) if (placed[coin]?.oid === o) delete placed[coin];
     try {
       const result = await exchange.cancel({ cancels: cancels.map(({ a, o }) => ({ a, o })) });
       const statuses = result?.response?.data?.statuses;
@@ -255,8 +260,9 @@ export const unprotected = (rows, mids) => (rows ?? []).filter((r) => r.status =
   .map((r) => ({ coin: r.coin, error: r.error ?? null, past: mids[r.coin] > 0 && (r.side > 0 ? mids[r.coin] <= r.stopPx : mids[r.coin] >= r.stopPx) }));
 
 /** Cancel the stops we manage, except on the coins in `keep`. For a flatten when stop upkeep is off. */
-export async function cancelAllStops({ info, exchange, owner, markets, keep = [] }) {
+export async function cancelAllStops({ info, exchange, owner, markets, keep = [], canCancel = () => true }) {
   const open = (await openStops({ info, owner, markets })).filter((o) => markets[o.coin] && !keep.includes(o.coin));
+  if (!canCancel()) return 0;
   if (open.length) await exchange.cancel({ cancels: open.map((o) => ({ a: markets[o.coin].asset, o: o.oid })) });
   return open.length;
 }

@@ -270,7 +270,7 @@ async function cycle(reason) {
     }
     dropSeen(expecting, positions);
     if (sc.enabled && approved) {
-      const send = ctl.live || sc.whenNotLive;
+      const send = () => sc.whenNotLive || (ctl.live && readControl().live === true);
       const res = await keepStops({ positions: read ? positions : null, readPositions, onEvent: (e) => say(e.msg, e), save: saveBook,
         info, exchange, owner: creds.owner, markets, book, mids: snap.mids, sc, send, builder: cfg.builderFee ? X1_BUILDER : null });
       if (res.positions) positions = res.positions;
@@ -285,7 +285,7 @@ async function cycle(reason) {
       if (out.unprotected.length) say(`no stop on ${out.unprotected.map((b) => b.coin).join(", ")}`, { kind: "error" });
     } else if (ctl.flatten && !out.skip && approved) {
       try {
-        const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: [...heldCoins(positions), ...Object.keys(expecting)] });
+        const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: [...heldCoins(positions), ...Object.keys(expecting)], canCancel: () => readControl().live === true });
         if (n) say(`flatten: cancelled ${n} resting stop(s)`, { kind: "control" });
       } catch (e) { say(`flatten: cancelling stops failed: ${e.message}`, { kind: "error" }); }
     }

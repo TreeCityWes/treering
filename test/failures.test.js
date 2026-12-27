@@ -125,6 +125,27 @@ test("one rejected stop does not hide the one that was accepted", async () => {
 });
 
 const one = { BTC: { szi: 0.001, entryPx: 50000 } };
+
+test("a flat snapshot invalidates cached protection before reopening", async () => {
+  const placed = {}, book = { trail: {}, oids: {} }, open = [];
+  const a = account({ positions: one, open });
+  await sync(a, book, { placed });
+  open.push(stop("BTC", 900));
+  await sync(a, book, { placed, positions: {} });
+  open.length = 0;
+  await sync(a, book, { placed });
+  assert.deepEqual(a.sent, [["place", [0]], ["cancel", [900]], ["place", [0]]]);
+});
+
+test("stop permissions are checked after reads and again after placement", async () => {
+  const a = account({ positions: one, open: [stop("ETH", 6)] });
+  const book = { trail: {}, oids: {} };
+  await sync(a, book, { send: () => false });
+  assert.deepEqual(a.sent, []);
+  await sync(a, book, { send: () => !a.sent.length });
+  assert.deepEqual(a.sent, [["place", [0]]]);
+  assert.equal(await cancelAllStops({ ...a, markets, canCancel: () => false }), 0);
+});
 const keep = (a, book, over = {}) => keepStops({ info: a.info, exchange: a.exchange, owner: "0x0", markets, book, positions: a.positions, readPositions: async () => a.positions, mids: { BTC: 50000 }, sc, send: true, builder: null, sleep, ...over });
 
 test("a stop placed without an answer is found on the next look, not placed again", async () => {
