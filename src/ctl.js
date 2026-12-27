@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Control the running bot without the TUI:  node src/ctl.js live on|off | pause | resume | flatten | run | status
-import { readControl, updateControl, readState } from "./control.js";
+import { readControl, updateControl, requestFlatten, readState } from "./control.js";
 
 const [cmd, arg] = process.argv.slice(2);
 const actions = {
@@ -10,7 +10,7 @@ const actions = {
   },
   pause: () => updateControl({ paused: true }),
   resume: () => updateControl({ paused: false }),
-  flatten: () => updateControl({ flatten: true }),
+  flatten: () => requestFlatten(),
   run: () => updateControl({ runNow: true }),
   status: () => {
     const s = readState();

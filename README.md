@@ -26,6 +26,10 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Trailing stop | Arms at +8%, moves to breakeven +0.1%, then trails 8% behind the best price; only tightens |
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
+| Flatten | Closes every position the bot can trade, then pauses. If the account does not show an earlier order yet, the bot pauses at once and keeps the request until it does. A position you open by hand in that time is closed too. A request is good for 5 minutes, also across a restart; after that it is dropped, the bot pauses and you are told; if Telegram cannot be reached, that message is kept and sent until it is accepted, also after a restart. A stop is removed only once its position is seen to be closed; anything still open keeps its stop and you are told |
+| Stop not confirmed | If a stop can't be placed or checked, the bot tries again within the same cycle, then after 15 s, 30 s and so on without sending other orders. While a position has no stop, or a new one may have none, you are told every cycle. It does not close the position for you |
+| No new positions | Nothing is opened or increased while the stops or their fills can't be checked, a position has no stop, or the account does not show the last order yet (also with "run now"). Closing and reducing carry on. After 5 minutes the bot also accepts your closing trade as the explanation, if you closed that position yourself. If the alert goes on although the account is right, restart the bot |
+| State not saved | While the bot cannot write its state (a full disk), it sends no new orders but keeps stops up to date |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
 | Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score, a history value out of range or no usable history to average, or whose own newest reading is over 10 minutes old, is held, with its stop and re-entry block kept, until its data is good again. If the feed's clock is over 2 minutes ahead of this machine's, the bot does not trade until they are within 30 seconds |
 
@@ -112,6 +116,10 @@ npm run watch        # read-only, refreshes every 2s under watch(1)
 
 The layout adapts from 80×24 to 220×60. Without a terminal UI: `node src/ctl.js status | live on|off | pause | resume | run | flatten`.
 
+The CLI and dashboard serialize writes using the `control.json.lock` directory. A busy error means the command was not saved. Check status before retrying. If a crash leaves this directory behind, new trading batches are blocked while protective stop upkeep continues. Stop all writers, verify the control file and outstanding orders, then remove only the empty lock directory before resuming. A pause cannot recall an order already submitted.
+
+Confirmed fills stay pending across restarts until reconciled. A legacy record without a target may need operator reconciliation. Stop replacements can briefly overlap while the new resting order is confirmed.
+
 <p align="center">
   <img src="docs/screenshots/standard.png" width="64%" alt="Standard layout, 120×40">
   <img src="docs/screenshots/compact.png" width="34%" alt="Compact layout, 80×24">
@@ -148,6 +156,7 @@ These only read data. Except for `npm run pnl`, they use the bot's own history i
 | `src/bot.js` | The cycle: signal → targets → orders → stop sync → alerts |
 | `src/strategy.js` | Target sizing and order building (pure, tested) |
 | `src/stops.js` | Hard stop, trailing stop, re-entry block, exchange sync |
+| `src/orders.js` | Order results, waiting for the account to catch up, flatten outcome (pure, tested) |
 | `src/hl.js` | Hyperliquid reads, signal fetch, order sending |
 | `src/tui.js`, `src/tui/` | Dashboard |
 | `src/alerts.js`, `src/watchdog.js` | Telegram alerts and the watchdog |
