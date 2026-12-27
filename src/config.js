@@ -86,24 +86,34 @@ function parseEnvFile(path) {
   return out;
 }
 
+/** "mainnet" or "testnet" in any capitalisation; unset or empty gives null (the default applies). Anything else is an error. */
+export function parseNetwork(value, name = "X1_NETWORK") {
+  if (value == null || value === "") return null;
+  const v = String(value).trim().toLowerCase();
+  if (v === "mainnet" || v === "testnet") return v;
+  throw new Error(`${name} must be "mainnet" or "testnet", with nothing after it on the line (got "${String(value).slice(0, 40)}")`);
+}
+
 export function loadCredentials() {
   const env = existsSync(PATHS.env) ? { ...parseEnvFile(PATHS.env), ...process.env } : process.env;
   const owner = env.X1_ACCOUNT_ADDRESS, key = env.X1_AGENT_PRIVATE_KEY;
   if (!/^0x[0-9a-fA-F]{40}$/.test(owner ?? "") || !/^0x[0-9a-fA-F]{64}$/.test(key ?? ""))
     throw new Error(`Set X1_ACCOUNT_ADDRESS and X1_AGENT_PRIVATE_KEY in ${PATHS.env}`);
-  return { owner, key, network: env.X1_NETWORK ?? null };
+  return { owner, key, network: parseNetwork(env.X1_NETWORK) };
 }
 
 /** The owner account address only (public), for read-only tools that must not need the agent key. */
 export function loadOwner() {
   let env = process.env;
   try { if (existsSync(PATHS.env)) env = { ...parseEnvFile(PATHS.env), ...process.env }; } catch { /* unreadable: fall back to the environment */ }
-  return /^0x[0-9a-fA-F]{40}$/.test(env.X1_ACCOUNT_ADDRESS ?? "") ? { owner: env.X1_ACCOUNT_ADDRESS, network: env.X1_NETWORK ?? null } : null;
+  return /^0x[0-9a-fA-F]{40}$/.test(env.X1_ACCOUNT_ADDRESS ?? "") ? { owner: env.X1_ACCOUNT_ADDRESS, network: parseNetwork(env.X1_NETWORK) } : null;
 }
 
 export function loadConfig() {
   const user = existsSync(PATHS.config) ? JSON.parse(readFileSync(PATHS.config, "utf8")) : {};
   const cfg = { ...DEFAULT_CONFIG, ...user, stops: { ...DEFAULT_CONFIG.stops, ...(user.stops ?? {}) }, rebalance: { ...DEFAULT_CONFIG.rebalance, ...(user.rebalance ?? {}) } };
+  cfg.network = parseNetwork(cfg.network, "config.network") ?? DEFAULT_CONFIG.network;
+  if (!(cfg.maxSignalAgeSec > 0)) throw new Error("config.maxSignalAgeSec must be > 0");
   if (!(cfg.smoothHours >= 0 && cfg.smoothHours <= 24)) throw new Error("config.smoothHours must be in [0, 24] (0 = raw score)");
   if (!(cfg.flipMinScore >= 0 && cfg.flipMinScore <= 100)) throw new Error("config.flipMinScore must be in [0, 100]");
   const rb = cfg.rebalance;

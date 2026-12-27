@@ -8,7 +8,7 @@
 //    flips direction, goes flat (|score| < deadband), leaves the signal, or its weight changes by
 //    more than reentryWeightChange (relative).
 import { DEADBAND } from "./config.js";
-import { formatPrice, formatSize } from "./strategy.js";
+import { formatPrice, formatSize, isHeld } from "./strategy.js";
 
 const BREAKEVEN_BUFFER = 0.001;
 
@@ -88,6 +88,7 @@ export async function detectStopFills({ info, owner, book, positions, signal, sc
   // Blocks are only lifted on a fresh reading: when the signal could not be fetched (canRelease
   // false) a missing score means "unknown", not "left the signal".
   if (canRelease) for (const [coin, block] of Object.entries(book.blocks)) {
+    if (isHeld(signal, coin)) continue;
     const score = signal.coins.find((c) => c.coin === coin || c.coin === coin.split(":").at(-1))?.score ?? null;
     const why = releaseReason(block, score, sc);
     if (why) { delete book.blocks[coin]; events.push({ kind: "control", msg: `re-entry block lifted on ${coin}: ${why}` }); }

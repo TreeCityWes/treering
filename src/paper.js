@@ -72,8 +72,9 @@ function fill(s, dSz, px) {
  * trade-price range since the previous cycle (from 1-minute candles), for stop triggers.
  * scoreSets: {hours: {coin: score}}, the scores averaged over each variant's smoothing length as
  * the live bot averages them. Without it, a smoothing variant uses an exponential average instead.
+ * held: coins whose reading was unusable this cycle; their re-entry blocks stay.
  */
-export function stepPaper(paper, { ts, mids, scores, cfg, equity, positions, trail, markets = null, ranges = null, scoreSets = null, variants = PAPER_VARIANTS }) {
+export function stepPaper(paper, { ts, mids, scores, cfg, equity, positions, trail, markets = null, ranges = null, scoreSets = null, held = [], variants = PAPER_VARIANTS }) {
   const dt = Math.max(0, ts - paper.lastTs);
   for (const v of variants) {
     if (!paper.variants[v.id]) { paper.variants[v.id] = freshVariant(v, { equity, positions, mids, trail, scores }); continue; }
@@ -95,7 +96,7 @@ export function stepPaper(paper, { ts, mids, scores, cfg, equity, positions, tra
         }
         vs[c] = x;
       }
-      s.last = { ...vs };
+      s.last = { ...vs, ...Object.fromEntries((held ?? []).map((c) => [c, s.last?.[c] ?? null])) };
     }
     // 3. Stops, checked against the price range since the last cycle (or this cycle's mid).
     if (sc.enabled !== false) for (const [c, p] of Object.entries(s.pos)) {
@@ -106,12 +107,12 @@ export function stepPaper(paper, { ts, mids, scores, cfg, equity, positions, tra
       s.equity += p.szi * (t.stopPx - m);
       fill(s, p.szi, t.stopPx); s.stopsHit++;
       // Scored with the last known reading when there is no fresh one, as the live bot does.
-      s.blocks[c] = { side, weight: ((vs ?? s.last)?.[c] ?? side * DEADBAND) / 100 };
+      s.blocks[c] = { side, weight: (s.last?.[c] ?? side * DEADBAND) / 100 };
       delete s.pos[c]; delete s.trail[c];
     }
     // 4. Decide and trade, only on a fresh signal.
     if (vs) {
-      for (const c of Object.keys(s.blocks)) if (releaseReason(s.blocks[c], vs[c], sc)) delete s.blocks[c];
+      for (const c of Object.keys(s.blocks)) if (!held?.includes(c) && releaseReason(s.blocks[c], vs[c], sc)) delete s.blocks[c];
       const current = Object.fromEntries(vc.markets.map((c) => [c, s.pos[c] && mids[c] > 0 ? s.pos[c].szi * mids[c] : 0]));
       const signal = { coins: Object.entries(vs).filter(([, x]) => x != null).map(([coin, score]) => ({ coin, score })) };
       for (const r of targetRows({ equity: s.equity, cfg: vc, signal, current })) {

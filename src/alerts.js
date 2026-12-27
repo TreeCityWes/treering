@@ -63,4 +63,20 @@ export function errorAlerts(A, out) {
   return msgs;
 }
 
+const HELD_CLEAR_MS = 6 * 3600_000;
+/**
+ * One message when a coin starts being held for unusable signal data, and one once it has not been held
+ * for six hours. A coin that keeps switching is therefore reported once. Mutates A.
+ */
+export function heldAlerts(A, held, now = Date.now()) {
+  const seen = { ...A.heldSeen }, fresh = held.filter((c) => !seen[c]).sort(), msgs = [];
+  for (const c of held) seen[c] = now;
+  if (fresh.length) msgs.push(`⚠️ Unusable signal data for ${fresh.join(", ")}. Positions there are held and keep their stop-losses until the data is valid again.`);
+  const clear = Object.keys(seen).filter((c) => now - seen[c] >= HELD_CLEAR_MS).sort();
+  for (const c of clear) delete seen[c];
+  if (clear.length) msgs.push(`✅ Signal data for ${clear.join(", ")} is valid again`);
+  A.heldSeen = seen;
+  return msgs;
+}
+
 export const money = (n, sign = false) => (n == null || !Number.isFinite(n) ? "—" : `${n < 0 ? "-" : sign && n > 0 ? "+" : ""}$${Math.abs(n).toFixed(2)}`);

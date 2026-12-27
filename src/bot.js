@@ -3,11 +3,11 @@
 // trade the owner account through a trading-only API wallet. Dry-run until `live` is on.
 import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "./config.js";
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
-import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal } from "./strategy.js";
+import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal, isHeld, holdStale, holdNoHistory, lastScores, withLastScores } from "./strategy.js";
 import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
 import { detectStopFills, syncStops, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
-import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money } from "./alerts.js";
+import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, heldAlerts, money } from "./alerts.js";
 import { initPaper, stepPaper, paperSummary, scoresFor, paperCoins, candleRange, paperHours, PAPER_VERSION } from "./paper.js";
 import { fetchPnl } from "./ledger.js";
 import { recordCycle } from "./history.js";
@@ -59,6 +59,7 @@ async function alertsFor(prev, out, stopEvents) {
   const stale = /signal (stale|unavailable)/.test(out.skip ?? "");
   if (stale && !A.stale) { A.stale = true; msgs.push(`⚠️ Mood Ring signal problem, so the bot is not trading (${out.skip}). Stop-losses stay in place.`); }
   else if (!stale && A.stale && !out.error) { A.stale = false; msgs.push("✅ Signal is fresh again; trading resumed"); }
+  if (out.signalHeld && !stale) msgs.push(...heldAlerts(A, out.signalHeld, out.ts));
   const today = new Date().toISOString().slice(0, 10);
   if (out.agentValidUntil) {
     const d = (out.agentValidUntil - Date.now()) / 864e5;
@@ -99,8 +100,9 @@ async function cycle(reason) {
     // A failed signal fetch must not fail the cycle: stop upkeep, flatten and P&L do not need it.
     const [snap, sig] = await Promise.all([snapshot(info, creds.owner, markets), fetchSignal().then((s) => ({ s }), (e) => ({ err: e?.message ?? String(e) }))]);
     // Decisions use each coin's score averaged over cfg.smoothHours (rawScore keeps the reading's own).
-    const rawSignal = sig.s ?? null;
+    const rawSignal = holdNoHistory(holdStale(sig.s ?? null, cfg.maxSignalAgeSec), cfg.smoothHours);
     const signal = smoothSignal(rawSignal, cfg.smoothHours);
+    const reading = smoothSignal(sig.s ?? null, cfg.smoothHours); // everything received, for the dashboard and history
     const snapAt = Date.now();
     const me = snap.agents.find((a) => a.address.toLowerCase() === agent.toLowerCase());
     const day = new Date().toISOString().slice(0, 10);
@@ -123,13 +125,16 @@ async function cycle(reason) {
       mode: snap.mode, equity: snap.equity, day, dayStart, dayPnl, killed, peakEquity, drawdown: dd.dd, spot: snap.spot, positions: snap.positions, mids: snap.mids, signalMids,
       agentValidUntil: me?.validUntil ?? null, builderFeeOk: snap.builderFeeUnits >= 50, signalError: sig.err ?? null,
       // Left unset when the fetch failed, so the saved state keeps the last good reading.
-      ...(signal ? { signal: { timestamp: signal.timestamp, timestampFrom: signal.timestampFrom, coins: signal.coins.map(({ history, points, rawScore, ...c }) => (rawScore === undefined ? c : { ...c, score: rawScore, smoothScore: c.score })) } } : {}),
+      ...(signal ? { signal: { timestamp: signal.timestamp, timestampFrom: signal.timestampFrom, coins: reading.coins.map(({ history, points, rawScore, ts, ...c }) => (rawScore === undefined ? c : { ...c, score: rawScore, smoothScore: c.score })) } } : {}),
     });
+    // Traded coins whose data is invalid, out of date or without history. Left unset when there is no signal at all.
+    if (signal) { out.signalHeld = cfg.markets.filter((c) => isHeld(signal, c)); out.lastScores = lastScores(state.lastScores, signal); }
+    if (out.signalHeld?.length) say(`unusable signal data for ${out.signalHeld.join(", ")}: holding`, { kind: "control" });
     if (signal?.timestampFrom === "server" && !warnedNoHistory) { warnedNoHistory = true; say("signal carries no history timestamps; the freshness check falls back to the server clock", { kind: "control" }); }
     const signalAge = signal?.timestamp ? (Date.now() - signal.timestamp) / 1000 : Infinity;
     const sc = cfg.stops;
     // Without a fresh signal, stop fills are still detected (scored with the last known reading) but no block is lifted.
-    if (sc.enabled) for (const e of await detectStopFills({ info, owner: creds.owner, book, positions: snap.positions, signal: signal ?? (state.signal ? { ...state.signal, coins: state.signal.coins.map((c) => ({ ...c, score: c.smoothScore ?? c.score })) } : { coins: [] }), sc, now: Date.now(), canRelease: !!signal })) { say(e.msg, e); if (e.stop) stopEvents.push(e); }
+    if (sc.enabled) for (const e of await detectStopFills({ info, owner: creds.owner, book, positions: snap.positions, signal: withLastScores(signal ?? (state.signal ? { ...state.signal, coins: state.signal.coins.map((c) => ({ ...c, score: c.smoothScore ?? c.score })) } : { coins: [] }), out.signalHeld ?? state.signalHeld, state.lastScores), sc, now: Date.now(), canRelease: !!signal })) { say(e.msg, e); if (e.stop) stopEvents.push(e); }
     out.stopEvents = stopEvents;
     // No signal: every score is unknown, so every row holds.
     out.rows = targetRows({ equity: snap.equity, cfg, signal: signal ?? { coins: [] }, current: snap.current, killed });
@@ -189,7 +194,7 @@ async function cycle(reason) {
         const candles = coins.length ? await minuteCandles(info, coins, paper.lastTs, snapAt) : {};
         ranges = Object.fromEntries(coins.map((c) => [c, candleRange(candles[c], paper.lastTs)]).filter(([, r]) => r));
       }
-      const ctx = { ts: snapAt, mids: snap.mids, scores, cfg, equity: snap.equity, positions: snap.positions, trail: book.trail, markets, ranges, scoreSets };
+      const ctx = { ts: snapAt, mids: snap.mids, scores, cfg, equity: snap.equity, positions: snap.positions, trail: book.trail, markets, ranges, scoreSets, held: out.signalHeld };
       paper = paper ? stepPaper(paper, ctx) : initPaper(ctx);
       writeJson(PATHS.paper, paper);
       out.paper = paperSummary(paper);
