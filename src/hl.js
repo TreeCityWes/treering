@@ -136,11 +136,16 @@ export async function sendOrders(exchange, orders, builderFee) {
   // that got no answer from the exchange, such as a timeout: the orders may still have gone through.
   let statuses;
   try { statuses = await orderStatuses(exchange, req); }
-  catch (e) { return orders.map((o) => ({ coin: o.coin, tag: o.tag, error: e.message ?? String(e), ...(e?.name === "ApiRequestError" ? {} : { unknown: true }) })); }
-  return orders.map((o, i) => [o, statuses[i] ?? { error: "no result for this order" }, !statuses[i]]).map(([o, s, unknown]) => ({
-    coin: o.coin, tag: o.tag, ...(unknown ? { unknown } : {}),
-    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx), oid: s.filled.oid } : {}),
-    ...(s.resting ? { resting: s.resting.oid } : {}),
-    ...(s.error ? { error: s.error } : {}),
-  }));
+  catch (e) {
+    const refused = e?.name === "ApiRequestError" && e.response?.status === "err";
+    return orders.map((o) => ({ coin: o.coin, tag: o.tag, isBuy: o.wire.b, error: e.message ?? String(e), ...(refused ? {} : { unknown: true }) }));
+  }
+  return orders.map((o, i) => {
+    const result = { coin: o.coin, tag: o.tag, isBuy: o.wire.b };
+    const s = statuses[i], filled = Number(s?.filled?.totalSz);
+    if (s?.error && !s.filled && !s.resting) return { ...result, error: s.error };
+    if (Number.isFinite(filled) && filled > 0 && !s.error && !s.resting)
+      return { ...result, filled, avgPx: Number(s.filled.avgPx), oid: s.filled.oid };
+    return { ...result, unknown: true, error: "no definitive IOC result", ...(s?.resting ? { resting: s.resting.oid } : {}) };
+  });
 }

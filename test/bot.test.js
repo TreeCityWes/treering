@@ -263,7 +263,9 @@ describe("the real cycle", { concurrency: 3 }, () => {
 
   test("a new position closed by hand before the account showed it: the bot carries on by itself", async () => {
     const r = await run({ until: 22 * MIN, score: [[0, 60], [12 * MIN, -60]], hand: [[4 * MIN, "BTC", 0]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
-    assert.deepEqual([r.pos.BTC.szi < 0, r.pos.ETH.szi < 0, stopped(r), r.most], [true, true, COINS, 1]);
+    assert.deepEqual([r.pos.BTC.szi < 0, r.pos.ETH.szi < 0, stopped(r)], [true, true, COINS]);
+    assert.ok(r.most <= 2); // replacement can rest briefly alongside the previous stop
+    assert.ok(r.open.every((o) => o.side === "B" && +o.sz === -r.pos[o.coin].szi));
   });
 
   test("a position opened again after one closed by hand gets its own stop", async () => {

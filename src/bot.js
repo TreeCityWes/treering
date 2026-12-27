@@ -35,7 +35,7 @@ const markets = await loadMarkets(info, ALL_MARKETS, { required: cfg.markets, on
 let state = readState() ?? {};
 // Stop book: trail state, resting stop oids, re-entry blocks, orders the account has to show. Persisted across restarts.
 const book = { trail: {}, oids: {}, blocks: {}, ...readJson(PATHS.stops, {}) };
-// Orders that filled, or got no answer, until the account shows a change (expectOrders).
+// Orders that filled, or got no answer, until reconciled (expectOrders).
 const expecting = book.expecting = recentOrders(book.expecting, Date.now());
 const saveBook = () => attempt("saving stops", () => writeJson(PATHS.stops, book));
 // False while state cannot be written. The bot then holds, because a restart would lose what it did.
@@ -188,16 +188,16 @@ async function cycle(reason) {
     if (signal?.timestampFrom === "server" && !warnedNoHistory) { warnedNoHistory = true; say("signal carries no history timestamps; the freshness check falls back to the server clock", { kind: "control" }); }
     const signalAge = signal?.timestamp ? (Date.now() - signal.timestamp) / 1000 : Infinity;
     const sc = cfg.stops;
-    dropSeen(expecting, snap.positions, { blocks: book.blocks, now: Date.now(), forget: !sc.enabled });
+    dropSeen(expecting, snap.positions, { now: Date.now() });
     // A failure here must not keep a flatten or the stop sync from running; what filled is found next time.
     try {
     // Without a fresh signal, stop fills are still detected (scored with the last known reading) but no block is lifted.
     if (sc.enabled) for (const e of await detectStopFills({ info, owner: creds.owner, book, positions: snap.positions, signal: signal ?? (state.signal ? { ...state.signal, coins: state.signal.coins.map((c) => ({ ...c, score: c.smoothScore ?? c.score })) } : { coins: [] }), sc, now: Date.now(), canRelease: !!signal })) { say(e.msg, e); if (e.stop) stopEvents.push(e); }
     out.stopEvents = stopEvents;
-    if (sc.enabled && overdue(expecting, Date.now()).length) dropUndone(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now());
+    if (overdue(expecting, Date.now()).length) dropUndone(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now(), snap.positions);
     } catch (e) { out.stopFillsError = e?.message ?? String(e); out.stopEvents = stopEvents; say(`checking stop fills failed: ${out.stopFillsError}`, { kind: "error" }); }
     // A position that is gone takes its trailing stop with it, before the coin can be opened again.
-    for (const coin of Object.keys(book.trail)) if (!snap.positions[coin]?.szi) delete book.trail[coin];
+    for (const coin of Object.keys(book.trail)) if (!snap.positions[coin]?.szi && !expecting[coin]) delete book.trail[coin];
     // No signal: every score is unknown, so every row holds.
     out.rows = targetRows({ equity: snap.equity, cfg, signal: signal ?? { coins: [] }, current: snap.current, killed });
     // Re-entry block: a coin whose stop fired is not re-opened until its signal changes.
@@ -257,7 +257,7 @@ async function cycle(reason) {
       ({ positions, settled, read } = await settlePositions({ read: readPositions, before: snap.positions, fills: out.fills }));
       if (!settled) say(read ? "the account does not show every order yet; using its last reading" : "the account could not be read after the orders", { kind: "error" });
     }
-    dropSeen(expecting, positions, { blocks: book.blocks });
+    dropSeen(expecting, positions);
     if (sc.enabled && approved) {
       const send = ctl.live || sc.whenNotLive;
       const res = await keepStops({ positions: read ? positions : null, readPositions, onEvent: (e) => say(e.msg, e), save: saveBook,
@@ -266,7 +266,7 @@ async function cycle(reason) {
       if (res.rows) out.stops = res.rows;
       out.held = heldCoins(positions).length;
       out.unprotected = unprotected(res.rows, snap.mids);
-      dropSeen(expecting, positions, { blocks: book.blocks });
+      dropSeen(expecting, positions);
       unverified = res.error ? `the last check of the stop-losses failed (${res.error})` : out.unprotected.length ? `no stop-loss on ${out.unprotected.map((b) => b.coin).join(", ")}` : null;
       out.unsettled = res.error ? [] : Object.keys(expecting).filter((c) => expecting[c].filled);
       out.overdue = overdue(expecting, Date.now());
@@ -274,7 +274,7 @@ async function cycle(reason) {
       if (out.unprotected.length) say(`no stop on ${out.unprotected.map((b) => b.coin).join(", ")}`, { kind: "error" });
     } else if (ctl.flatten && !out.skip && approved) {
       try {
-        const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: heldCoins(positions) });
+        const n = await cancelAllStops({ info, exchange, owner: creds.owner, markets, keep: [...heldCoins(positions), ...Object.keys(expecting)] });
         if (n) say(`flatten: cancelled ${n} resting stop(s)`, { kind: "control" });
       } catch (e) { say(`flatten: cancelling stops failed: ${e.message}`, { kind: "error" }); }
     }

@@ -31,7 +31,7 @@ test("a send with no answer is marked unknown; a refusal by the exchange is not"
 test("settlePositions rides out failed reads and never throws", async () => {
   let n = 0;
   const read = async () => { n++; if (n < 3) throw new Error("429"); return n < 4 ? {} : { BTC: { szi: 0.001 } }; };
-  assert.deepEqual(await settlePositions({ read, before: {}, fills: [{ coin: "BTC", filled: 0.001 }], sleep }), { positions: { BTC: { szi: 0.001 } }, settled: true, read: true });
+  assert.deepEqual(await settlePositions({ read, before: {}, fills: [{ coin: "BTC", isBuy: true, filled: 0.001 }], sleep }), { positions: { BTC: { szi: 0.001 } }, settled: true, read: true });
   assert.equal(n, 4);
   const down = await settlePositions({ read: async () => { throw new Error("down"); }, before: { ETH: { szi: 1 } }, fills: [{ coin: "ETH", unknown: true }], sleep });
   assert.deepEqual(down, { positions: { ETH: { szi: 1 } }, settled: false, read: false });
@@ -54,19 +54,21 @@ test("flatten reports what is still open, not sent, or unconfirmed", () => {
 });
 
 test("orders are remembered until the account shows them; an unanswered one only for a while", () => {
-  const x = expectOrders({}, [{ coin: "BTC", tag: "OPEN", filled: 1 }, { coin: "ETH", tag: "OPEN", unknown: true }, { coin: "SOL", tag: "OPEN", error: "no" }], {}, 1000);
+  const x = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1 }, { coin: "ETH", tag: "OPEN", unknown: true }, { coin: "SOL", tag: "OPEN", error: "no" }], {}, 1000);
   dropSeen(x, {}, { now: 2000 });
   assert.deepEqual(Object.keys(x), ["BTC", "ETH"]);
   dropSeen(x, {}, { now: 1000 + LOST_MS });
   assert.deepEqual(Object.keys(x), ["BTC"]);
   expectOrders(x, [{ coin: "BTC", tag: "FLATTEN", unknown: true }], {}, 9000);
-  assert.deepEqual(x.BTC, { szi: 0, filled: true, own: false, closing: false, at: 1000 });
+  assert.equal(x.BTC.at, 1000);
   dropSeen(x, { BTC: { szi: 1 } });
+  assert.ok(x.BTC);
+  dropSeen(x, { BTC: { szi: 1 } }, { now: 9000 + LOST_MS });
   assert.deepEqual(x, {});
 });
 
 test("a filled order the account never showed is forgotten only when later fills undid it", () => {
-  const x = () => expectOrders({}, [{ coin: "BTC", tag: "OPEN", filled: 1.5, oid: 7 }], {}, 0), left = (fills, now = LOST_MS) => { const e = x(); dropUndone(e, fills, now); return Object.keys(e); };
+  const x = () => expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1.5, oid: 7 }], {}, 0), left = (fills, now = LOST_MS) => { const e = x(); dropUndone(e, fills, now, {}); return Object.keys(e); };
   const open = { coin: "BTC", oid: 7, side: "B", sz: "1.5", time: 100 }, close = [{ coin: "BTC", oid: 8, side: "A", sz: "1", time: 200 }, { coin: "BTC", oid: 9, side: "A", sz: "0.5", time: 300 }];
   assert.deepEqual(left([open, ...close]), []);
   assert.deepEqual(left([open, ...close], LOST_MS - 1), ["BTC"]);
@@ -247,7 +249,7 @@ test("stop alerts: a position opened since the last good check is named until a 
   const A = {}, bad = { stopSyncError: "429", fills: [] };
   stopAlerts(A, bad, true); stopAlerts(A, bad, true); // reported once already
   assert.deepEqual(stopAlerts(A, bad, true), []);
-  assert.match(stopAlerts(A, { ...bad, fills: [{ coin: "BTC", tag: "OPEN", filled: 1 }, { coin: "ETH", tag: "CLOSE", filled: 1 }] }, true)[0], /after sending orders.*no stop yet: BTC\./);
+  assert.match(stopAlerts(A, { ...bad, fills: [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1 }, { coin: "ETH", tag: "CLOSE", filled: 1 }] }, true)[0], /after sending orders.*no stop yet: BTC\./);
   for (const o of [bad, { error: "timed out" }, bad]) assert.match(stopAlerts(A, o, true)[0], /no stop yet: BTC\./);
   // Named next to a coin that is known to have no stop, too.
   assert.match(stopAlerts(A, { ...bad, unprotected: [{ coin: "ETH" }] }, true)[0], /NO STOP-LOSS on ETH.*either: BTC\./);
@@ -280,4 +282,92 @@ test("attempt reports a failed write instead of throwing", (t) => {
   t.mock.method(console, "error", () => {});
   assert.equal(attempt("x", () => { throw new Error("ENOSPC"); }), false);
   assert.equal(attempt("x", () => {}), true);
+});
+
+test("partial reversal reconciles signed executions, including across a long restart", async () => {
+  for (const side of [1, -1]) {
+    const before = { BTC: { szi: side * 0.3 } };
+    const orders = ["FLIP-CLOSE", "FLIP-OPEN"].map((tag) => ({ coin: "BTC", tag, wire: { b: side < 0, s: "0.3" } }));
+    const statuses = ["0.3", "0.1"].map((totalSz, i) => ({ filled: { oid: i + 10, totalSz, avgPx: "50000" } }));
+    const fills = await sendOrders({ order: async () => ({ response: { data: { statuses } } }) }, orders, false);
+    const final = { BTC: { szi: -side * 0.1 } };
+    const readings = [{}, { BTC: { szi: side * 0.1 } }, final];
+    const result = await settlePositions({ before, fills, sleep, read: async () => readings.shift() });
+    assert.equal(result.settled, true);
+    assert.equal(result.positions, final);
+    const saved = JSON.parse(JSON.stringify(expectOrders({}, fills, before, 1)));
+    const pending = recentOrders(saved, LOST_MS * 2);
+    dropSeen(pending, {}, { blocks: { BTC: {} }, now: LOST_MS * 2 });
+    assert.ok(pending.BTC);
+    assert.equal(holdOrders(orders, { expecting: pending }).orders.length, 0);
+    dropSeen(pending, final);
+    assert.deepEqual(pending, {});
+  }
+});
+
+test("missing or malformed flip leg cannot confirm at the close or on unrelated movement", async () => {
+  const before = { BTC: { szi: 1 } };
+  for (const status of [undefined, {}, { filled: { totalSz: "bad" } }, { resting: { oid: 123 } }]) {
+    const statuses = [{ filled: { totalSz: "1", oid: 10 } }, status];
+    const orders = ["FLIP-CLOSE", "FLIP-OPEN"].map((tag) => ({ coin: "BTC", tag, wire: { b: false } }));
+    const fills = await sendOrders({ order: async () => ({ response: { data: { statuses } } }) }, orders, false);
+    assert.equal(fills[1].unknown, true);
+    for (const positions of [{}, { BTC: { szi: 2 } }]) {
+      assert.equal((await settlePositions({ before, fills, sleep, read: async () => positions })).settled, false);
+      const x = expectOrders({}, fills, before, 0);
+      dropSeen(x, positions);
+      assert.ok(x.BTC);
+    }
+  }
+});
+
+test("a pending reversal keeps protection during a transient flat reading", async () => {
+  const a = account({ positions: {}, open: [stop("BTC", 7)] });
+  const book = { trail: { BTC: { side: 1 } }, oids: { BTC: 7 }, expecting: { BTC: { target: -1 } } };
+  await sync(a, book);
+  assert.deepEqual(a.sent, []);
+  assert.equal(book.oids.BTC, 7);
+});
+
+test("replacement removes only backups whose successors are confirmed resting", async () => {
+  const open = [stop("BTC", 7), stop("ETH", 8)];
+  const positions = { BTC: { szi: 0.002, entryPx: 50000 }, ETH: { szi: 1, entryPx: 2000 } };
+  for (const status of [{ error: "refused" }, { filled: { oid: 42 } }, {}]) {
+    const a = account({ positions, open, statuses: [{ resting: { oid: 41 } }, status] });
+    const book = { trail: {}, oids: { BTC: 7, ETH: 8 } };
+    const res = await sync(a, book);
+    assert.equal(res.failed, true);
+    assert.deepEqual(a.sent, [["place", [0, 1]], ["cancel", [7]]]);
+    assert.deepEqual(book.oids, { BTC: 41, ETH: 8 });
+    assert.deepEqual(book.past.BTC, [7]);
+    assert.equal(res.rows[1].status, "placing");
+  }
+});
+
+test("a timed out replacement keeps its backup until the new stop appears", async () => {
+  const open = [{ ...stop("BTC", 7), sz: "0.0005" }];
+  const a = account({ positions: one, open });
+  a.exchange.order = async () => { a.sent.push("place"); open.push(stop("BTC", 8)); throw new Error("timeout"); };
+  const book = { trail: {}, oids: { BTC: 7 } };
+  const res = await keep(a, book);
+  assert.equal(res.error, null);
+  assert.deepEqual(a.sent, ["place", ["cancel", [7]]]);
+  assert.equal(book.oids.BTC, 8);
+});
+
+test("a partial close requires the exact remaining size, even with stops disabled", () => {
+  const pending = expectOrders({}, [{ coin: "BTC", isBuy: true, filled: 0.1, oid: 4 }], { BTC: { szi: -0.3 } }, 0);
+  for (const positions of [{}, { BTC: { szi: -0.25 } }, { BTC: { szi: 0.2 } }]) {
+    dropSeen(pending, positions, { now: LOST_MS, forget: true });
+    assert.ok(pending.BTC);
+  }
+  dropSeen(pending, { BTC: { szi: -0.2 } });
+  assert.deepEqual(pending, {});
+});
+
+test("an unanswered flatten cannot report success on a later empty plan", () => {
+  const expecting = expectOrders({}, [{ coin: "BTC", tag: "FLATTEN", unknown: true }], one, 0);
+  const result = flattenResult({ skip: "no orders needed", positions: {}, markets, settled: true, expecting, now: 500 });
+  assert.equal(result.waiting, true);
+  assert.equal(result.ok, false);
 });

@@ -155,23 +155,29 @@ export async function syncStops({ info, exchange, owner, markets, book, position
     const plan = stopPlan({ side, entry: p.entryPx }, mids[coin], book.trail[coin], sc);
     const want = stopOrder(m, side, size, plan.stopPx, sc);
     const mine = open.filter((o) => o.coin === coin);
+    // A stale snapshot can still show the old side while a reversal is pending.
+    const removable = mine.filter((o) => !book.expecting?.[coin] || o.side === (want.b ? "B" : "A"));
     const match = [...mine, ...(placed[coin] ? [placed[coin]] : [])].find((o) => Number(o.sz) === Number(want.s) && Number(o.triggerPx) === Number(want.t.trigger.triggerPx) && o.side === (want.b ? "B" : "A"));
-    for (const o of mine) if (o.oid !== match?.oid) cancels.push({ coin, a: m.asset, o: o.oid });
-    if (!match) places.push({ coin, wire: want, plan });
+    // A cached acknowledgement avoids another placement on a lagging read. Only a
+    // visible match or a fresh resting acknowledgement authorizes removal of backups.
+    if (match && mine.includes(match)) {
+      for (const o of removable) if (o.oid !== match.oid) cancels.push({ coin, a: m.asset, o: o.oid });
+    }
+    if (!match) {
+      const backup = mine.find((o) => o.side === (want.b ? "B" : "A"));
+      if (backup) setOid(book, coin, backup.oid);
+      places.push({ coin, wire: want, plan, mine: removable });
+    }
     else setOid(book, coin, match.oid);
     book.trail[coin] = { ...plan, stopPx: Number(want.t.trigger.triggerPx) };
     const dist = mids[coin] > 0 ? Math.abs(plan.stopPx / mids[coin] - 1) : null;
     rows.push({ coin, side, size, entry: p.entryPx, stopPx: Number(want.t.trigger.triggerPx), armed: plan.armed, best: plan.best, distPct: dist, status: match ? "resting" : send ? "placing" : "planned" });
   }
   // Stops left on coins we no longer hold.
-  for (const o of open) if (!(Math.abs(positions[o.coin]?.szi ?? 0) > 0) && markets[o.coin]) cancels.push({ coin: o.coin, a: markets[o.coin].asset, o: o.oid });
-  for (const coin of Object.keys(book.trail)) if (!(Math.abs(positions[coin]?.szi ?? 0) > 0)) { delete book.trail[coin]; setOid(book, coin, null); }
+  for (const o of open) if (!book.expecting?.[o.coin] && (positions[o.coin]?.szi ?? 0) === 0 && markets[o.coin]) cancels.push({ coin: o.coin, a: markets[o.coin].asset, o: o.oid });
+  for (const coin of Object.keys(book.trail)) if (!book.expecting?.[coin] && (positions[coin]?.szi ?? 0) === 0) { delete book.trail[coin]; setOid(book, coin, null); }
 
   if (!send) return { rows, events, cancels: cancels.length, places: places.length };
-  if (cancels.length) {
-    try { await exchange.cancel({ cancels: cancels.map(({ a, o }) => ({ a, o })) }); }
-    catch (e) { failed = true; events.push({ kind: "error", msg: `stop cancel failed: ${e.message}` }); }
-  }
   if (places.length) {
     const before = { ...book.pending }, at = Date.now();
     book.pending ??= {};
@@ -184,20 +190,36 @@ export async function syncStops({ info, exchange, owner, markets, book, position
       const st = await orderStatuses(exchange, req);
       places.forEach((x, i) => {
         const s = st[i] ?? {};
-        // Trigger orders come back as {resting:{oid}} (or a similar {<state>:{oid}} wrapper).
-        const oid = s.resting?.oid ?? Object.values(s).find((v) => v && typeof v === "object" && v.oid)?.oid;
+        const oid = s.resting?.oid;
         const r = rows.find((rr) => rr.coin === x.coin);
-        if (oid) { setOid(book, x.coin, oid); r.status = "resting"; placed[x.coin] = { oid, sz: x.wire.s, triggerPx: x.wire.t.trigger.triggerPx, side: x.wire.b ? "B" : "A" }; } else failed = true;
-        if (s.error) r.error = s.error;
-        if (oid || s.error) answered(x.coin); else unknown = true;
-        events.push(s.error ? { kind: "error", msg: `stop ${x.coin}: ${s.error}` } : { kind: "control", msg: `stop ${x.coin} ${x.plan.side > 0 ? "sell" : "buy"} ${x.wire.s} @ trigger ${x.wire.t.trigger.triggerPx}${x.plan.armed ? " (trailing)" : ""}` });
+        if (Number.isSafeInteger(oid) && oid > 0 && !s.error && !s.filled) {
+          setOid(book, x.coin, oid);
+          r.status = "resting";
+          placed[x.coin] = { oid, sz: x.wire.s, triggerPx: x.wire.t.trigger.triggerPx, side: x.wire.b ? "B" : "A" };
+          for (const old of x.mine) if (old.oid !== oid) cancels.push({ coin: x.coin, a: x.wire.a, o: old.oid });
+          answered(x.coin);
+        } else {
+          failed = true;
+          r.error = s.error || "resting stop unconfirmed";
+          if (s.error) answered(x.coin); else unknown = true;
+        }
+        events.push(r.error ? { kind: "error", msg: `stop ${x.coin}: ${r.error}` } : { kind: "control", msg: `stop ${x.coin} ${x.plan.side > 0 ? "sell" : "buy"} ${x.wire.s} @ trigger ${x.wire.t.trigger.triggerPx}${x.plan.armed ? " (trailing)" : ""}` });
       });
     } catch (e) {
       failed = true;
-      if (e?.name === "ApiRequestError") places.forEach((x) => answered(x.coin)); else unknown = true;
+      if (e?.name === "ApiRequestError" && e.response?.status === "err") places.forEach((x) => answered(x.coin)); else unknown = true;
       for (const x of places) rows.find((r) => r.coin === x.coin).error = e.message;
       events.push({ kind: "error", msg: `stop placement failed: ${e.message}` });
     }
+  }
+  if (cancels.length) {
+    try {
+      const result = await exchange.cancel({ cancels: cancels.map(({ a, o }) => ({ a, o })) });
+      const statuses = result?.response?.data?.statuses;
+      if (statuses && (statuses.length !== cancels.length || statuses.some((s) => s !== "success")))
+        throw new Error("not all cancellations confirmed");
+    }
+    catch (e) { failed = true; events.push({ kind: "error", msg: `stop cancel failed: ${e.message}` }); }
   }
   return { rows, events, cancels: cancels.length, places: places.length, failed, unknown };
 }
@@ -213,7 +235,7 @@ export async function syncStops({ info, exchange, owner, markets, book, position
 export async function keepStops({ positions, readPositions, onEvent = () => {}, tries = 4, delayMs = 2000, sleep = wait, ...args }) {
   let rows = null, error = null, unknown = false;
   const placed = {};
-  for (let i = 0, rounds = tries; i < rounds; i++) {
+  for (let i = 0; i < tries; i++) {
     if (i) await sleep(delayMs);
     try {
       if (i || !positions) positions = await readPositions();
@@ -221,7 +243,7 @@ export async function keepStops({ positions, readPositions, onEvent = () => {}, 
       rows = res.rows; error = null;
       res.events.forEach(onEvent);
       if (!res.failed && !(unknown && res.places)) break;
-      if (!res.failed) rounds = i + 2;
+      if (!res.failed || !rows.some((r) => r.status === "placing")) error = "stop cleanup unconfirmed";
       unknown ||= res.unknown;
     } catch (e) { error = e.message ?? String(e); }
   }
