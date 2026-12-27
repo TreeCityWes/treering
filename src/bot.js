@@ -4,7 +4,8 @@
 import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "./config.js";
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
 import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal } from "./strategy.js";
-import { readControl, updateControl, updateFlatten, dispatchAllowed, acknowledgeRun, readState, readJson, writeJson, logEvent } from "./control.js";
+import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
+import { updateFlatten, dispatchAllowed, acknowledgeRun } from "./control.js";
 import { detectStopFills, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
 import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money } from "./alerts.js";
