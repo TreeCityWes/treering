@@ -17,7 +17,7 @@ import tls from "node:tls";
 import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 
 const realFs = { ...fs }, DIR = process.env.FAKE_DIR, WORLD = join(DIR, "world.json");
@@ -26,6 +26,17 @@ const block = (what) => () => { realFs.writeFileSync(join(DIR, "blocked"), what)
 net.connect = net.createConnection = net.Socket.prototype.connect = block("net");
 tls.connect = block("tls"); dns.lookup = block("dns");
 http.request = http.get = https.request = https.get = block("http");
+
+// Exercise SDK request construction without deriving an account or signing anything.
+registerHooks({
+  resolve(name, context, next) {
+    if (name !== "viem/accounts" || !context.parentURL?.endsWith("/src/hl.js")) return next(name, context);
+    const stub = `export const privateKeyToAccount = () => ({
+      address: process.env.FAKE_AGENT, signTypedData: async (_request) => "0x" + "00".repeat(64) + "1b"
+    });`;
+    return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(stub) };
+  },
+});
 
 const COINS = ["BTC", "ETH", "SOL", "HYPE", "ZEC", "NEAR"], XYZ = ["GOOGL", "NVDA", "BRENTOIL", "GOLD", "MU", "INTC"].map((c) => `xyz:${c}`);
 const START = Date.parse("2026-11-10T06:00:00Z");
@@ -125,6 +136,10 @@ globalThis.fetch = async (url, { body, signal } = {}) => {
   const u = String(url), q = body ? JSON.parse(body) : {}, at = () => w.now - START;
   const on = u.startsWith("https://api.telegram.org/") ? "TELEGRAM" : u === "https://api.hyperliquid.xyz/info" ? q.type : u === "https://api.hyperliquid.xyz/exchange" ? (q.action.type === "cancel" ? "CANCEL" : q.action.orders[0].t.trigger ? "PLACE" : "ORDER") : u.includes("/api/daytraders") ? "SIGNAL" : block(u)();
   const n = seen[on] = (seen[on] ?? 0) + 1;
+  if (on === "SIGNAL" && n === 1 && scenario.duringSignal) {
+    const path = join(DIR, "control.json");
+    realFs.writeFileSync(path, JSON.stringify({ ...JSON.parse(realFs.readFileSync(path, "utf8")), ...scenario.duringSignal }));
+  }
   const act = (scenario.faults ?? []).find((f) => f.on === on && (!f.only || q.text.includes(f.only)) && (f.from === undefined ? n >= f.nth && n < f.nth + (f.times ?? 1) : at() >= f.from && at() < f.to))?.act;
   const noAnswer = () => new Promise((_, no) => signal?.addEventListener("abort", () => no(signal.reason)));
   if (on === "TELEGRAM") {

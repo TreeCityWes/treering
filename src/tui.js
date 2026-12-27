@@ -74,7 +74,10 @@ process.on("exit", () => out.write(`${ESC}?25h${ESC}?1049l`));
 process.on("SIGTERM", quit);
 process.stdin.setRawMode(true);
 process.stdin.setEncoding("utf8");
-process.stdin.on("data", onKey);
+process.stdin.on("data", (key) => {
+  try { onKey(key); }
+  catch (e) { flash(C.warn(`Command failed: ${e.message}`)); render(); }
+});
 out.on("resize", () => { out.write(`${ESC}2J`); render(); });
 // Draw immediately; the signal fills in when the first fetch returns.
 render();

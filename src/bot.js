@@ -4,7 +4,7 @@
 import { ALL_MARKETS, PATHS, loadConfig, loadCredentials, ensureDataDir } from "./config.js";
 import { makeClients, loadMarkets, fetchSignal, snapshot, sendOrders, minuteCandles } from "./hl.js";
 import { targetRows, buildOrders, drawdownCheck, formatSize, formatPrice, smoothSignal } from "./strategy.js";
-import { readControl, updateControl, readState, readJson, writeJson, logEvent } from "./control.js";
+import { readControl, updateControl, updateFlatten, dispatchAllowed, acknowledgeRun, readState, readJson, writeJson, logEvent } from "./control.js";
 import { detectStopFills, cancelAllStops } from "./stops.js";
 import { X1_BUILDER } from "./config.js";
 import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, money } from "./alerts.js";
@@ -67,7 +67,7 @@ function dropFlatten(ctl, now) {
   // Without Telegram there is nobody to report to later: the log has it.
   if (d && alertsOn()) dropped = d;
   // One write, so that the request never disappears without the report being kept.
-  attempt("clearing the request", () => updateControl({ flatten: false, flattenAt: null, paused: true, ...(dropped || ctl.flattenDropped ? { flattenDropped: dropped } : {}) }));
+  attempt("clearing the request", () => updateFlatten(ctl, { flatten: false, flattenAt: null, paused: true, ...(dropped || ctl.flattenDropped ? { flattenDropped: dropped } : {}) }));
   refused = true;
   if (!d) return null;
   const msg = droppedText(d, { paused: true });
@@ -147,7 +147,10 @@ async function cycle(reason) {
   const stopEvents = [];
   const out = { ts: started, pid: process.pid, network, owner: creds.owner, agent, live: ctl.live, paused: ctl.paused, reason, cfg, skip: null, error: null, pnl: null, pnlError: null, stopSyncError: null, stopFillsError: null, unprotected: [], unsettled: [], flattenResult: null, flattenRepeat: ctl.flatten && !!state.flattenResult?.waiting, heldOrders: [], rows: [], orders: [], fills: [] };
   // A flatten counts from when it was asked for. Without a time it has just been seen, except when starting.
-  if (ctl.flatten && !ctl.flattenAt && !["startup", "once"].includes(reason)) attempt("saving the request time", () => updateControl({ flattenAt: ctl.flattenAt = started }));
+  if (ctl.flatten && !ctl.flattenAt && !["startup", "once"].includes(reason)) {
+    attempt("saving the request time", () => updateFlatten(ctl, { flattenAt: started }));
+    ctl.flattenAt = started;
+  }
   if (!dropped && ctl.flattenDropped) attempt("clearing the report", () => updateControl({ flattenDropped: null }));
   out.flattenResult = dropFlatten(ctl, started);
   if (flattenStale(ctl, started)) { ctl.flatten = out.flattenRepeat = false; ctl.paused = out.paused = true; }
@@ -241,6 +244,13 @@ async function cycle(reason) {
       if (!stored && !ctl.flatten) out.skip = "state cannot be saved";
     }
     if (!out.skip) {
+      // Planning awaited remote snapshots. A newer operator command takes priority.
+      if (!dispatchAllowed(ctl) || flattenStale(ctl, Date.now())) {
+        out.skip = "controls changed, unavailable or expired during planning";
+        saveBook(); // discard the pre-send marker for orders never dispatched
+      }
+    }
+    if (!out.skip) {
       out.fills = await sendOrders(exchange, out.orders, cfg.builderFee);
       // Orders that the account does not show yet: their stops may be missing. Remembered until it does.
       expectOrders(expecting, out.fills, snap.positions, Date.now());
@@ -307,7 +317,7 @@ async function cycle(reason) {
     if (ctl.flatten) {
       out.flattenResult = flattenResult({ skip: out.skip, positions, markets, settled, expecting, now: Date.now(), repeat: out.flattenRepeat });
       if (dropped && !out.flattenResult.waiting) dropped.later = laterRequest(out.flattenResult.msg, Date.now());
-      attempt("saving the pause", () => updateControl({ paused: true, ...(out.flattenResult.waiting ? { flatten: true } : { flatten: false, flattenAt: null }), ...(dropped ? { flattenDropped: dropped } : {}) })); out.paused = true;
+      attempt("saving the pause", () => updateFlatten(ctl, { paused: true, ...(out.flattenResult.waiting ? {} : { flatten: false, flattenAt: null }), ...(dropped ? { flattenDropped: dropped } : {}) })); out.paused = true;
       say(out.flattenResult.msg, { kind: out.flattenResult.ok ? "control" : "error" });
     }
     say(`cycle: equity $${snap.equity.toFixed(2)}, ${out.orders.length} order(s)${out.skip ? `, not sent: ${out.skip}` : ", sent"}`, { kind: "cycle", equity: snap.equity, orders: out.orders.length, skip: out.skip, live: ctl.live });
@@ -349,9 +359,10 @@ let holdUntil = 0;
 while (!once && !stopping) {
   await new Promise((r) => setTimeout(r, 1000));
   tell();
-  const reason = cycleDue({ ctl: readControl(), now: Date.now(), nextCycleAt: state.nextCycleAt, tradeAt, holdUntil });
+  const requested = readControl();
+  const reason = cycleDue({ ctl: requested, now: Date.now(), nextCycleAt: state.nextCycleAt, tradeAt, holdUntil });
   if (!reason) continue;
-  if (reason === "flatten" || reason === "manual") attempt("clearing the request", () => updateControl({ runNow: false }));
+  if (requested.runNow && (reason === "flatten" || reason === "manual")) attempt("clearing the request", () => acknowledgeRun(requested));
   await cycle(reason);
   // A request that is still pending (the cycle failed, or the flag could not be cleared) waits 10s.
   const left = readControl();

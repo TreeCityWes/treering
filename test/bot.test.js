@@ -6,7 +6,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { privateKeyToAccount } from "viem/accounts";
 
 const BOT = fileURLToPath(new URL("../src/bot.js", import.meta.url)), FAKE = new URL("./support/exchange.js", import.meta.url).href;
 const KEY = `0x${"7a".repeat(32)}`, MIN = 60_000, COINS = ["BTC", "ETH"]; // a made-up key
@@ -23,7 +22,7 @@ async function run(scenario, prev, down = 0) {
   if (!prev) writeFileSync(at("control.json"), JSON.stringify({ paused: false, live: true, flatten: false, runNow: false }));
   // Nothing of the caller's environment or of the repo's own settings files gets through.
   const env = Object.fromEntries(["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
-  Object.assign(env, { FAKE_DIR: dir, FAKE_AGENT: privateKeyToAccount(KEY).address, TREERING_DATA_DIR: dir, TREERING_CONFIG_FILE: at("config.json"), TREERING_ENV_FILE: at("none"), TREERING_ALERTS_FILE: at("none"),
+  Object.assign(env, { FAKE_DIR: dir, FAKE_AGENT: "0x" + "11".repeat(20), TREERING_DATA_DIR: dir, TREERING_CONFIG_FILE: at("config.json"), TREERING_ENV_FILE: at("none"), TREERING_ALERTS_FILE: at("none"),
     X1_ACCOUNT_ADDRESS: `0x${"22".repeat(20)}`, X1_AGENT_PRIVATE_KEY: KEY, X1_NETWORK: "mainnet", ...(scenario.noTelegram ? {} : { TELEGRAM_BOT_TOKEN: "test", TELEGRAM_CHAT_ID: "test" }) });
   if (down) { const w = json("world.json"); w.now += down; writeFileSync(at("world.json"), JSON.stringify(w)); }
   let log = "";
@@ -40,6 +39,13 @@ const stopped = (r) => r.open.map((o) => o.coin).sort();
 const opens = (r, coin) => r.orders.flatMap((s) => s.orders).filter((o) => o.coin === coin && !o.reduce).length;
 
 describe("the real cycle", { concurrency: 3 }, () => {
+  test("operator commands during planning supersede the pending batch", async () => {
+    for (const change of [{ paused: true }, { live: false }, { flatten: true }]) {
+      const r = await run({ until: 20_000, duringSignal: change });
+      assert.equal(r.orders.length, 0, JSON.stringify(change));
+      assert.match(r.log, /controls changed/);
+    }
+  });
   test("opens, places one stop per position, then leaves both alone", async () => {
     const r = await run({ until: 11 * MIN });
     assert.deepEqual([Object.keys(r.pos), stopped(r), r.orders.length, r.sent.length, r.most], [COINS, COINS, 1, 2, 1]);

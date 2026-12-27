@@ -102,6 +102,10 @@ npm run watch        # read-only, refreshes every 2s under watch(1)
 
 The layout adapts from 80×24 to 220×60. Without a terminal UI: `node src/ctl.js status | live on|off | pause | resume | run | flatten`.
 
+The CLI and dashboard serialize writes using the `control.json.lock` directory. A busy error means the command was not saved. Check status before retrying. If a crash leaves this directory behind, new trading batches are blocked while protective stop upkeep continues. Stop all writers, verify the control file and outstanding orders, then remove only the empty lock directory before resuming. A pause cannot recall an order already submitted.
+
+Confirmed fills stay pending across restarts until reconciled. A legacy record without a target may need operator reconciliation. Stop replacements can briefly overlap while the new resting order is confirmed.
+
 <p align="center">
   <img src="docs/screenshots/standard.png" width="64%" alt="Standard layout, 120×40">
   <img src="docs/screenshots/compact.png" width="34%" alt="Compact layout, 80×24">
