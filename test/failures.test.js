@@ -126,6 +126,20 @@ test("one rejected stop does not hide the one that was accepted", async () => {
 
 const one = { BTC: { szi: 0.001, entryPx: 50000 } };
 
+test("a reversed stale snapshot cannot cause both duplicate stops to be cancelled", async () => {
+  const open = [stop("BTC", 7), stop("BTC", 8)];
+  const a = account({ positions: one, open });
+  const book = { trail: {}, oids: {} };
+  a.exchange.cancel = async ({ cancels }) => {
+    a.sent.push(cancels.map(c => c.o));
+    open.reverse();
+    throw Error("lost response");
+  };
+  await keep(a, book);
+  assert.deepEqual(a.sent, [[8]]);
+  assert.equal(book.oids.BTC, 7);
+});
+
 test("a flat snapshot invalidates cached protection before reopening", async () => {
   const placed = {}, book = { trail: {}, oids: {} }, open = [];
   const a = account({ positions: one, open });

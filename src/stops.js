@@ -142,10 +142,12 @@ export async function detectStopFills({ info, owner, book, positions, signal, sc
  * not succeed, so run it again on a new reading; `unknown`: a placement got no answer and may be resting.
  * `placed` remembers what earlier rounds of the same cycle placed, in case the open orders lag behind.
  */
-export async function syncStops({ info, exchange, owner, markets, book, positions, mids, sc, send, builder, save = () => {}, placed = {} }) {
+export async function syncStops({ info, exchange, owner, markets, book, positions, mids, sc, send, builder, save = () => {}, placed = {}, cancelled = new Set() }) {
   const events = [], rows = [];
   let failed = false, unknown = false;
-  const open = await openStops({ info, owner, markets });
+  // A retry may read a lagging snapshot in a different order. Never rely on
+  // a stop we already asked to cancel, even if its cancellation timed out.
+  const open = (await openStops({ info, owner, markets })).filter(o => !cancelled.has(o.oid));
   const cancels = [], places = [];
   const permitted = typeof send === "function" ? send : () => send;
   const enabled = permitted();
@@ -217,7 +219,10 @@ export async function syncStops({ info, exchange, owner, markets, book, position
   }
   if (cancels.length && permitted()) {
     // Even a timed-out cancellation may have reached the exchange.
-    for (const { coin, o } of cancels) if (placed[coin]?.oid === o) delete placed[coin];
+    for (const { coin, o } of cancels) {
+      cancelled.add(o);
+      if (placed[coin]?.oid === o) delete placed[coin];
+    }
     try {
       const result = await exchange.cancel({ cancels: cancels.map(({ a, o }) => ({ a, o })) });
       const statuses = result?.response?.data?.statuses;
@@ -239,12 +244,12 @@ export async function syncStops({ info, exchange, owner, markets, book, position
  */
 export async function keepStops({ positions, readPositions, onEvent = () => {}, tries = 4, delayMs = 2000, sleep = wait, ...args }) {
   let rows = null, error = null, unknown = false;
-  const placed = {};
+  const placed = {}, cancelled = new Set();
   for (let i = 0; i < tries; i++) {
     if (i) await sleep(delayMs);
     try {
       if (i || !positions) positions = await readPositions();
-      const res = await syncStops({ ...args, positions, placed });
+      const res = await syncStops({ ...args, positions, placed, cancelled });
       rows = res.rows; error = null;
       res.events.forEach(onEvent);
       if (!res.failed && !(unknown && res.places)) break;
