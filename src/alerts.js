@@ -40,6 +40,17 @@ export async function notify(text) {
   }
 }
 
+/**
+ * Alert once when a condition starts and once when it ends. A[key] is set or cleared only after the
+ * message was delivered, so an alert that could not be sent is tried again on the next run.
+ */
+export async function alertOnce(A, key, active, { raise, clear, send = notify, save, now = Date.now() }) {
+  if (active === !!A[key]) return;
+  if (!(await send(active ? raise() : clear(A[key])))) return;
+  if (active) A[key] = now; else delete A[key];
+  save(A);
+}
+
 /** Small persisted memory so alerts fire on transitions, not every cycle. */
 export const alertState = () => readJson(ALERT_STATE, {});
 export const saveAlertState = (s) => writeJson(ALERT_STATE, s);
