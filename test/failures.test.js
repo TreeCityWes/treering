@@ -135,8 +135,9 @@ test("a reversed stale snapshot cannot cause both duplicate stops to be cancelle
     open.reverse();
     throw Error("lost response");
   };
-  await keep(a, book);
-  assert.deepEqual(a.sent, [[8]]);
+  const result = await keep(a, book);
+  assert.deepEqual(a.sent, [[8], [8], [8], [8]]);
+  assert.equal(result.error, "stop cleanup unconfirmed");
   assert.equal(book.oids.BTC, 7);
 });
 

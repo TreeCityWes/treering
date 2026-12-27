@@ -147,7 +147,7 @@ export async function syncStops({ info, exchange, owner, markets, book, position
   let failed = false, unknown = false;
   // A retry may read a lagging snapshot in a different order. Never rely on
   // a stop we already asked to cancel, even if its cancellation timed out.
-  const open = (await openStops({ info, owner, markets })).filter(o => !cancelled.has(o.oid));
+  const open = await openStops({ info, owner, markets });
   const cancels = [], places = [];
   const permitted = typeof send === "function" ? send : () => send;
   const enabled = permitted();
@@ -162,14 +162,15 @@ export async function syncStops({ info, exchange, owner, markets, book, position
     const mine = open.filter((o) => o.coin === coin);
     // A stale snapshot can still show the old side while a reversal is pending.
     const removable = mine.filter((o) => !book.expecting?.[coin] || o.side === (want.b ? "B" : "A"));
-    const match = [...mine, ...(placed[coin] ? [placed[coin]] : [])].find((o) => Number(o.sz) === Number(want.s) && Number(o.triggerPx) === Number(want.t.trigger.triggerPx) && o.side === (want.b ? "B" : "A"));
+    const reliable = mine.filter(o => !cancelled.has(o.oid));
+    const match = [...reliable, ...(placed[coin] ? [placed[coin]] : [])].find((o) => Number(o.sz) === Number(want.s) && Number(o.triggerPx) === Number(want.t.trigger.triggerPx) && o.side === (want.b ? "B" : "A"));
     // A cached acknowledgement avoids another placement on a lagging read. Only a
     // visible match or a fresh resting acknowledgement authorizes removal of backups.
     if (match && mine.includes(match)) {
       for (const o of removable) if (o.oid !== match.oid) cancels.push({ coin, a: m.asset, o: o.oid });
     }
     if (!match) {
-      const backup = mine.find((o) => o.side === (want.b ? "B" : "A"));
+      const backup = reliable.find((o) => o.side === (want.b ? "B" : "A"));
       if (backup) setOid(book, coin, backup.oid);
       places.push({ coin, wire: want, plan, mine: removable });
     }
