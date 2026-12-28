@@ -53,14 +53,17 @@ export const recentOrders = (saved, now) => Object.fromEntries(Object.entries(sa
 
 export function expectOrders(expecting, fills, before, now) {
   for (const f of fills) {
+    if (f.tag === "FLATTEN" && !f.unknown && expecting[f.coin]) expecting[f.coin].closing = now;
     if (!(f.filled > 0 || f.unknown)) continue;
     const szi = before[f.coin]?.szi ?? 0;
     const x = expecting[f.coin] ??= { szi, target: szi, filled: false, own: true, closing: false, at: now };
     if (f.tag !== "FLATTEN") x.own = false;
     if (f.unknown) x.unknownAt = now;
     if (!(f.filled > 0)) continue;
+    // Only unanswered orders so far. If the account moved, they are in `before` already: count from there.
+    if (!x.filled && !sameSize(szi, x.szi, x.szi)) x.szi = x.target = szi;
     x.filled = true;
-    if (f.tag === "FLATTEN") x.closing = true;
+    if (f.tag === "FLATTEN") x.closing = now;
     if (typeof f.isBuy === "boolean" && Number.isFinite(x.target) && Number.isFinite(f.filled))
       x.target += f.isBuy ? f.filled : -f.filled;
     else delete x.target;
@@ -85,24 +88,32 @@ export function dropSeen(expecting, positions, { now = 0 } = {}) {
 export const overdue = (expecting, now) => Object.keys(expecting).filter((c) => expecting[c].filled && now - expecting[c].at >= LOST_MS);
 
 /**
- * Forget overdue orders that were undone since, for example because the position was closed by hand: the
- * account is then right to show the size from before. `fills` must hold every one of the coin's orders, and
- * everything filled from the first of them on must add up to nothing.
+ * Forget overdue orders once the exchange's own record explains the account. `fills` must hold the coin's
+ * fills since the first of them. When all of the bot's orders are in it and the last fill leaves exactly the
+ * size the account shows, that reading is right, whatever else traded: an order that got no answer, a trade
+ * by hand, a stop.
  */
-export function dropUndone(expecting, fills, now, positions) {
+export function dropReconciled(expecting, fills, now, positions) {
   for (const coin of overdue(expecting, now)) {
-    const x = expecting[coin];
-    if (x.missingOid || x.unknownAt != null || !sameSize(sizeAt(positions, coin), x.szi, x.szi)) continue;
-    const oids = expecting[coin].oids ?? [], own = fills.filter((f) => f.coin === coin && oids.includes(f.oid));
-    if (!oids.length || !oids.every((oid) => own.some((f) => f.oid === oid))) continue;
-    const from = Math.min(...own.map((f) => f.time));
-    const history = fills.filter((f) => f.coin === coin && f.time >= from);
-    if (history.some((f) => !["A", "B"].includes(f.side) || !(Number(f.sz) > 0))) continue;
-    const net = (list) => list.reduce((n, f) => n + (f.side === "B" ? 1 : -1) * Number(f.sz), 0);
-    if (Number.isFinite(x.target) && !sameSize(x.szi + net(own), x.target, x.szi)) continue;
-    if (sameSize(net(history), 0, Math.max(...history.map((f) => Number(f.sz))))) delete expecting[coin];
+    const x = expecting[coin], oids = x.oids ?? [], history = fills.filter((f) => f.coin === coin);
+    if (x.missingOid || x.unknownAt != null || !oids.length || !oids.every((oid) => history.some((f) => f.oid === oid))) continue;
+    if (lastSizes(history).some((size) => sameSize(sizeAt(positions, coin), size, size))) delete expecting[coin];
   }
 }
+
+// The size after the last fill. Fills of the same millisecond may come in any order: the last is one that no other starts from.
+function lastSizes(history) {
+  const time = Math.max(...history.map((f) => f.time)), last = history.filter((f) => f.time === time).map((f) => {
+    const from = f.startPosition == null ? NaN : Number(f.startPosition), sz = Number(f.sz);
+    return { from, sz, to: from + (f.side === "B" ? sz : f.side === "A" ? -sz : NaN) };
+  });
+  if (last.some((f) => !Number.isFinite(f.to) || !(f.sz > 0))) return [];
+  return last.map((f) => f.to).filter((to) => !last.some((f) => sameSize(f.from, to, f.sz)));
+}
+
+/** A closing order that was answered is not repeated for this long; after that, what is still open is closed again. */
+const CLOSING_MS = 60_000;
+export const justClosed = (x, now) => typeof x?.closing === "number" && Math.abs(now - x.closing) < CLOSING_MS;
 
 /**
  * What may be sent now. Orders that open or increase a position are held while `reason` says why the stops

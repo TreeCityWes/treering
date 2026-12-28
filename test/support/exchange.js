@@ -8,7 +8,7 @@
 //   or [{ on, from, to, act }] in ms.
 // `on` is an info request type, or ORDER, PLACE (stops), CANCEL, SIGNAL, TELEGRAM. `nth` counts from 1. `act`:
 //   lost (never arrives), unanswered (arrives, no reply), http500, crash (arrives, bot dies), or
-//   { reject: message, coin }. TELEGRAM takes no message with any of these, nor when it crashes; `only` limits
+//   { reject: message, coin }, or { partial: share } (that part of each order fills). TELEGRAM takes no message with any of these, nor when it crashes; `only` limits
 //   the fault to messages with that text.
 // The world is kept in FAKE_DIR/world.json, so a second run continues it like a restart.
 import fs from "node:fs";
@@ -81,7 +81,7 @@ function fill(coin, d, px, oid) {
   const pnl = closing ? -d * (px - p.entry) : 0;
   w.cash += pnl;
   if (szi) w.pos[coin] = { szi, entry: closing ? p.entry : px }; else delete w.pos[coin];
-  w.fills.push({ coin, oid, tid: w.fills.length + 1, time: w.now, px: String(px), sz: String(Math.abs(d)), side: d > 0 ? "B" : "A", closedPnl: String(pnl), fee: "0", builderFee: "0", dir: `${closing ? "Close" : "Open"} ${(closing ? p.szi : d) > 0 ? "Long" : "Short"}` });
+  w.fills.push({ coin, oid, tid: w.fills.length + 1, time: w.now, px: String(px), sz: String(Math.abs(d)), side: d > 0 ? "B" : "A", startPosition: String(p?.szi ?? 0), closedPnl: String(pnl), fee: "0", builderFee: "0", dir: `${closing ? "Close" : "Open"} ${(closing ? p.szi : d) > 0 ? "Long" : "Short"}` });
   w.views.push({ t: w.now, pos: structuredClone(w.pos) });
 }
 function trigger() {
@@ -119,10 +119,10 @@ function exchange(action, reject) {
   if (action.type === "cancel") return { type: "cancel", data: { statuses: action.cancels.map(({ o }) => { const n = w.open.length; w.open = w.open.filter((x) => x.oid !== o); return w.open.length < n ? "success" : { error: "already canceled or filled" }; }) } };
   return { type: "order", data: { statuses: action.orders.map((o) => {
     const coin = COINS[o.a], px = price(coin), p = w.pos[coin], d = o.b ? +o.s : -o.s;
-    if (reject && (!reject.coin || reject.coin === coin)) return { error: reject.reject };
+    if (reject?.reject && (!reject.coin || reject.coin === coin)) return { error: reject.reject };
     if (o.r && !(p && Math.sign(p.szi) !== Math.sign(d))) return { error: "Reduce only order would increase position." };
     const oid = ++w.oid;
-    if (!o.t.trigger) { fill(coin, d, px, oid); return { filled: { oid, totalSz: o.s, avgPx: String(px) } }; }
+    if (!o.t.trigger) { const part = +(d * (reject?.partial ?? 1)).toFixed(3); fill(coin, part, px, oid); return { filled: { oid, totalSz: String(Math.abs(part)), avgPx: String(px) } }; }
     const t = +o.t.trigger.triggerPx;
     if (o.b ? px >= t : px <= t) return { error: "Invalid TP/SL price." };
     (w.stops ??= []).push(oid);
@@ -157,7 +157,7 @@ globalThis.fetch = async (url, { body, signal } = {}) => {
   if (on === "SIGNAL") return reply({ now: w.now, coins: COINS.map((coin) => ({ coin, score: score(), history: [[w.now - 60_000, score()]] })) });
   if (!q.action) return reply(info[on](q));
   if (on !== "CANCEL") w.sent.push({ at: at(), on, orders: q.action.orders.map((o) => ({ coin: COINS[o.a], buy: o.b, reduce: o.r })) });
-  const response = exchange(q.action, act?.reject && act);
+  const response = exchange(q.action, (act?.reject || act?.partial) && act);
   trigger();
   if (act === "crash") process.exit(1);
   return act === "unanswered" ? noAnswer() : reply({ status: "ok", response });

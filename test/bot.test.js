@@ -267,6 +267,22 @@ describe("the real cycle", { concurrency: 3 }, () => {
     assert.ok(r.says(/flatten done/)[0] > lag);
   });
 
+  test("an open that got no answer but filled, then a flatten that fills partly: nothing is left open or stuck", async () => {
+    const unanswered = { on: "ORDER", nth: 1, act: "unanswered" }, flat = (t) => [t, { flatten: true, flattenAt: Date.parse("2026-11-10T06:00:00Z") + t, flattenId: String(t) }];
+    const once = await run({ until: 9 * MIN, control: [flat(MIN)], faults: [unanswered, { on: "ORDER", nth: 2, act: { partial: 0.4 } }] });
+    assert.deepEqual([once.pos, once.open, once.book.expecting], [{}, [], {}]);
+    assert.ok(once.orders.at(-1).at < 3 * MIN, "the rest is closed soon");
+    // Filled in full: no stops left behind, a position opened by hand later can be flattened, and trading resumes.
+    const r = await run({ until: 24 * MIN, control: [flat(MIN), flat(10 * MIN), [12 * MIN, { paused: false }]], hand: [[8 * MIN, "BTC", 1]], faults: [unanswered] });
+    assert.deepEqual([r.orders.filter((o) => o.at > 9 * MIN && o.at < 12 * MIN).length, opens(r, "BTC"), stopped(r), r.book.expecting], [1, 2, COINS, {}]);
+    assert.ok(r.open.every((o) => +o.sz === r.pos[o.coin].szi));
+  });
+
+  test("traded by hand before the account showed the order: the bot carries on by itself", async () => {
+    const r = await run({ until: 11 * MIN, hand: [[4 * MIN, "BTC", -1.4]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
+    assert.deepEqual([r.pos.BTC.szi, r.open.find((o) => o.coin === "BTC").sz, stopped(r), r.book.expecting], [0.1, "0.1", COINS, {}]);
+  });
+
   test("a new position closed by hand before the account showed it: the bot carries on by itself", async () => {
     const r = await run({ until: 22 * MIN, score: [[0, 60], [12 * MIN, -60]], hand: [[4 * MIN, "BTC", 0]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
     assert.deepEqual([r.pos.BTC.szi < 0, r.pos.ETH.szi < 0, stopped(r)], [true, true, COINS]);
