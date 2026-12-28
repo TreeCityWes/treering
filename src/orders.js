@@ -21,7 +21,9 @@ export async function orderStatuses(exchange, req) {
 const sameSize = (a, b, base) => Number.isFinite(a) && Number.isFinite(b) &&
   Math.abs(a - b) <= 4 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b), Math.abs(base));
 const sizeAt = (positions, coin) => Object.hasOwn(positions, coin) ? positions[coin]?.szi : 0;
-const confirmed = (x, positions, coin) => x.filled && x.unknownAt == null && Number.isFinite(x.target) &&
+// Closing orders only, none answered, and the coin is flat now: nothing is left for them to close.
+const closedUnanswered = (x, positions, coin) => x.own && !x.filled && !!x.szi && sizeAt(positions, coin) === 0;
+const confirmed = (x, positions, coin) => closedUnanswered(x, positions, coin) || x.filled && x.unknownAt == null && Number.isFinite(x.target) &&
   sameSize(sizeAt(positions, coin), x.target, x.szi);
 
 // Retry lagging account reads. The last good snapshot can still be used for stop upkeep.
@@ -97,18 +99,18 @@ export function dropReconciled(expecting, fills, now, positions) {
   for (const coin of overdue(expecting, now)) {
     const x = expecting[coin], oids = x.oids ?? [], history = fills.filter((f) => f.coin === coin);
     if (x.missingOid || x.unknownAt != null || !oids.length || !oids.every((oid) => history.some((f) => f.oid === oid))) continue;
-    if (lastSizes(history).some((size) => sameSize(sizeAt(positions, coin), size, size))) delete expecting[coin];
+    if (lastFills(history).some((f) => sameSize(sizeAt(positions, coin), f.to, f.from))) delete expecting[coin];
   }
 }
 
-// The size after the last fill. Fills of the same millisecond may come in any order: the last is one that no other starts from.
-function lastSizes(history) {
+// The last fill, with the size before and after it. Fills of the same millisecond may come in any order: the last is one that no other starts from.
+function lastFills(history) {
   const time = Math.max(...history.map((f) => f.time)), last = history.filter((f) => f.time === time).map((f) => {
     const from = f.startPosition == null ? NaN : Number(f.startPosition), sz = Number(f.sz);
     return { from, sz, to: from + (f.side === "B" ? sz : f.side === "A" ? -sz : NaN) };
   });
   if (last.some((f) => !Number.isFinite(f.to) || !(f.sz > 0))) return [];
-  return last.map((f) => f.to).filter((to) => !last.some((f) => sameSize(f.from, to, f.sz)));
+  return last.filter(({ to, sz }) => !last.some((f) => sameSize(f.from, to, sz)));
 }
 
 /** A closing order that was answered is not repeated for this long; after that, what is still open is closed again. */

@@ -79,6 +79,7 @@ test("a filled order the account never showed is forgotten only when the fills e
   assert.equal(left([open, ...close]), 0);
   assert.equal(left([open, ...close], { now: LOST_MS - 1 }), 1);
   assert.equal(left([open, close[0]], { szi: 0.5 }), 0); // reduced by hand
+  assert.equal(left([open, fill(8, "A", 1.41, 200, 1.5)], { szi: 0.09 }), 0); // 1.5 - 1.41 is not exactly 0.09
   assert.equal(left([open, fill(8, "B", 1, 200, 1.5)], { szi: 2.5 }), 0); // increased by hand
   assert.equal(left([fill(6, "B", 1, 50, 0), fill(7, "B", 1.5, 100, 1)], { szi: 2.5 }), 0); // after an order that got no answer
   // Not at another size, not without the order itself, not by another coin, not on incomplete records.
@@ -103,12 +104,21 @@ test("a fill after an order that got no answer counts from what the account show
   assert.deepEqual(seen, {});
   // Once an order filled, a reading that lags does not move the starting point.
   const lag = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1, oid: 1 }], {}, 0);
-  assert.equal(expectOrders(lag, [{ coin: "BTC", tag: "ADD", isBuy: true, filled: 1, oid: 2 }], { BTC: { szi: 1 } }, 1).BTC.target, 2);
+  assert.equal(expectOrders(lag, [{ coin: "BTC", tag: "ADD", isBuy: true, filled: 1, oid: 2 }], { BTC: { szi: 0.5 } }, 1).BTC.target, 2);
 });
 
 test("an answered close is not repeated for a minute, an unanswered one is", () => {
   const x = (o, now = 1000) => justClosed(expectOrders({}, [{ coin: "BTC", tag: "FLATTEN", isBuy: false, ...o }], { BTC: { szi: 1 } }, 1000).BTC, now);
   assert.deepEqual([x({ filled: 1 }), x({ filled: 1 }, 60_999), x({ filled: 1 }, 61_000), x({ unknown: true }), justClosed({ closing: true }, 0), justClosed(undefined, 0)], [true, true, false, false, false, false]);
+});
+
+test("a refused close also waits a minute; unanswered closes are settled once the coin is flat", () => {
+  const x = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1, oid: 1 }], {}, 0);
+  expectOrders(x, [{ coin: "BTC", tag: "FLATTEN", isBuy: false, error: "no" }], {}, 5000);
+  assert.deepEqual([justClosed(x.BTC, 6000), x.BTC.target], [true, 1]);
+  const pending = (tag) => expectOrders({}, [{ coin: "BTC", tag, isBuy: false, unknown: true }], { BTC: { szi: 1 } }, 0);
+  const left = (tag, positions) => { const e = pending(tag); dropSeen(e, positions, { now: 1 }); return Object.keys(e).length; };
+  assert.deepEqual([left("FLATTEN", {}), left("FLATTEN", { BTC: { szi: 0.5 } }), left("FLIP-CLOSE", {})], [0, 1, 1]);
 });
 
 test("a request or a noted order is only good for five minutes", () => {

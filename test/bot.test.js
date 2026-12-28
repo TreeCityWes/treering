@@ -278,9 +278,14 @@ describe("the real cycle", { concurrency: 3 }, () => {
     assert.ok(r.open.every((o) => +o.sz === r.pos[o.coin].szi));
   });
 
+  test("a flatten that got no answer but went through is reported as done", async () => {
+    const r = await run({ until: 13 * MIN, control: [[340_000, { flatten: true }]], faults: [{ on: "ORDER", nth: 2, act: "unanswered" }] });
+    assert.deepEqual([r.pos, r.open, r.book.expecting, r.says(/dropped/), r.log.match(/flatten[^\n]*done|no open positions to close/g)?.length], [{}, [], {}, [], 1], r.log);
+  });
+
   test("traded by hand before the account showed the order: the bot carries on by itself", async () => {
-    const r = await run({ until: 11 * MIN, hand: [[4 * MIN, "BTC", -1.4]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
-    assert.deepEqual([r.pos.BTC.szi, r.open.find((o) => o.coin === "BTC").sz, stopped(r), r.book.expecting], [0.1, "0.1", COINS, {}]);
+    const r = await run({ until: 11 * MIN, hand: [[4 * MIN, "BTC", -1.41]], faults: [{ on: "clearinghouseState", from: 300, to: 7 * MIN, act: "http500" }] });
+    assert.deepEqual([r.pos.BTC.szi, r.open.find((o) => o.coin === "BTC").sz, stopped(r), r.book.expecting], [0.09, "0.09", COINS, {}]);
   });
 
   test("a new position closed by hand before the account showed it: the bot carries on by itself", async () => {
