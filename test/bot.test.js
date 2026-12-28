@@ -280,7 +280,7 @@ describe("the real cycle", { concurrency: 3 }, () => {
 
   test("a flatten that got no answer but went through is reported as done", async () => {
     const r = await run({ until: 13 * MIN, control: [[340_000, { flatten: true }]], faults: [{ on: "ORDER", nth: 2, act: "unanswered" }] });
-    assert.deepEqual([r.pos, r.open, r.book.expecting, r.says(/dropped/), r.log.match(/flatten[^\n]*done|no open positions to close/g)?.length], [{}, [], {}, [], 1], r.log);
+    assert.deepEqual([r.pos, r.open, r.book.expecting, r.says(/dropped/), r.says(/flatten done/).length], [{}, [], {}, [], 1], r.log);
   });
 
   test("traded by hand before the account showed the order: the bot carries on by itself", async () => {

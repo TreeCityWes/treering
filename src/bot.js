@@ -115,7 +115,7 @@ async function alertsFor(prev, out, stopEvents) {
   msgs.push(...stopAlerts(A, out, cfg.stops.enabled), ...fillAlerts(A, out));
   const fr = out.flattenResult;
   if (fr && !fr.ok && !fr.dropped && !(fr.waiting && out.flattenRepeat)) msgs.push(`⚠️ ${fr.msg}`);
-  else if (fr?.ok && out.flattenRepeat) msgs.push(`✅ ${fr.msg}`);
+  else if (fr?.ok && (out.flattenRepeat || out.fills.some((f) => f.unknown))) msgs.push(`✅ ${fr.msg}`);
   if (!stored && !A.storage) { A.storage = true; msgs.push("⚠️ The bot cannot save its state (is the disk full?). It sends no new orders until it can; stop-losses are still kept up to date."); }
   else if (stored && A.storage) { delete A.storage; msgs.push("✅ State is being saved again"); }
   if (prev.day && out.day && prev.day !== out.day) msgs.push(dailySummary(prev, out));
