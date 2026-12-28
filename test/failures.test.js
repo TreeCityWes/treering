@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay, expectOrders, dropSeen, dropUndone, holdOrders, overdue, recentOrders, flattenStale, LOST_MS } from "../src/orders.js";
+import { orderStatuses, settlePositions, flattenResult, cycleDue, nextDelay, expectOrders, dropSeen, dropReconciled, justClosed, holdOrders, overdue, recentOrders, flattenStale, LOST_MS } from "../src/orders.js";
 import { sendOrders, loadMarkets } from "../src/hl.js";
 import { detectStopFills, syncStops, keepStops, cancelAllStops } from "../src/stops.js";
 import { stopAlerts, fillAlerts } from "../src/alerts.js";
@@ -67,14 +67,48 @@ test("orders are remembered until the account shows them; an unanswered one only
   assert.deepEqual(x, {});
 });
 
-test("a filled order the account never showed is forgotten only when later fills undid it", () => {
-  const x = () => expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1.5, oid: 7 }], {}, 0), left = (fills, now = LOST_MS) => { const e = x(); dropUndone(e, fills, now, {}); return Object.keys(e); };
-  const open = { coin: "BTC", oid: 7, side: "B", sz: "1.5", time: 100 }, close = [{ coin: "BTC", oid: 8, side: "A", sz: "1", time: 200 }, { coin: "BTC", oid: 9, side: "A", sz: "0.5", time: 300 }];
-  assert.deepEqual(left([open, ...close]), []);
-  assert.deepEqual(left([open, ...close], LOST_MS - 1), ["BTC"]);
-  // Not all of it, not without the order itself, not by another coin, and nothing from before it counts.
-  for (const fills of [[], [open], [open, close[0]], close, [open, { ...close[0], coin: "ETH", sz: "1.5" }], [{ ...close[0], sz: "1.5", time: 50 }, open]]) assert.deepEqual(left(fills), ["BTC"]);
-  assert.deepEqual([overdue(x(), LOST_MS - 1), overdue(x(), LOST_MS)], [[], ["BTC"]]);
+test("a filled order the account never showed is forgotten only when the fills explain the account", () => {
+  const fill = (oid, side, sz, time, startPosition, coin = "BTC") => ({ coin, oid, side, sz: String(sz), time, startPosition: String(startPosition) });
+  const left = (fills, { now = LOST_MS, szi = 0, ...extra } = {}) => {
+    const e = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1.5, oid: 7 }], {}, 0);
+    Object.assign(e.BTC, extra);
+    dropReconciled(e, fills, now, szi ? { BTC: { szi } } : {});
+    return Object.keys(e).length;
+  };
+  const open = fill(7, "B", 1.5, 100, 0), close = [fill(8, "A", 1, 200, 1.5), fill(9, "A", 0.5, 300, 0.5)];
+  assert.equal(left([open, ...close]), 0);
+  assert.equal(left([open, ...close], { now: LOST_MS - 1 }), 1);
+  assert.equal(left([open, close[0]], { szi: 0.5 }), 0); // reduced by hand
+  assert.equal(left([open, fill(8, "B", 1, 200, 1.5)], { szi: 2.5 }), 0); // increased by hand
+  assert.equal(left([fill(6, "B", 1, 50, 0), fill(7, "B", 1.5, 100, 1)], { szi: 2.5 }), 0); // after an order that got no answer
+  // Not at another size, not without the order itself, not by another coin, not on incomplete records.
+  for (const fills of [[], [open], [open, close[0]], close, [open, fill(8, "A", 1.5, 200, 1.5, "ETH")], [open, { ...close[0], sz: "1.5", startPosition: undefined }], [open, { ...close[0], sz: "1.5", side: "?" }]]) assert.equal(left(fills), 1);
+  assert.equal(left([open, ...close], { missingOid: true }), 1);
+  assert.equal(left([open, ...close], { unknownAt: 0 }), 1);
+  // One order in several fills of the same millisecond, in any order: only the size after all of them counts.
+  const parts = [fill(8, "A", 0.5, 200, 1.5), fill(8, "A", 0.4, 200, 1), fill(8, "A", 0.6, 200, 0.6)];
+  for (const list of [parts, parts.toReversed()]) assert.deepEqual([left([open, ...list]), left([open, ...list], { szi: 0.6 }), left([open, ...list], { szi: 1 })], [0, 1, 1]);
+  const x = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1.5, oid: 7 }], {}, 0);
+  assert.deepEqual([overdue(x, LOST_MS - 1), overdue(x, LOST_MS)], [[], ["BTC"]]);
+});
+
+test("a fill after an order that got no answer counts from what the account shows by then", () => {
+  const open = () => expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, unknown: true }], {}, 0);
+  const flatten = { coin: "BTC", tag: "FLATTEN", isBuy: false, filled: 0.6, oid: 5 };
+  const seen = expectOrders(open(), [flatten], { BTC: { szi: 1.5 } }, 1000);
+  assert.ok(Math.abs(seen.BTC.target - 0.9) < 1e-12);
+  dropSeen(seen, { BTC: { szi: 0.9 } }, { now: 2000 });
+  assert.ok(seen.BTC); // something may still arrive
+  dropSeen(seen, { BTC: { szi: 0.9 } }, { now: LOST_MS });
+  assert.deepEqual(seen, {});
+  // Once an order filled, a reading that lags does not move the starting point.
+  const lag = expectOrders({}, [{ coin: "BTC", tag: "OPEN", isBuy: true, filled: 1, oid: 1 }], {}, 0);
+  assert.equal(expectOrders(lag, [{ coin: "BTC", tag: "ADD", isBuy: true, filled: 1, oid: 2 }], { BTC: { szi: 1 } }, 1).BTC.target, 2);
+});
+
+test("an answered close is not repeated for a minute, an unanswered one is", () => {
+  const x = (o, now = 1000) => justClosed(expectOrders({}, [{ coin: "BTC", tag: "FLATTEN", isBuy: false, ...o }], { BTC: { szi: 1 } }, 1000).BTC, now);
+  assert.deepEqual([x({ filled: 1 }), x({ filled: 1 }, 60_999), x({ filled: 1 }, 61_000), x({ unknown: true }), justClosed({ closing: true }, 0), justClosed(undefined, 0)], [true, true, false, false, false, false]);
 });
 
 test("a request or a noted order is only good for five minutes", () => {

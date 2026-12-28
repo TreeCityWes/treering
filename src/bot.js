@@ -12,7 +12,7 @@ import { notify, alertsEnabled, alertState, saveAlertState, errorAlerts, heldAle
 import { initPaper, stepPaper, paperSummary, scoresFor, paperCoins, candleRange, paperHours, PAPER_VERSION } from "./paper.js";
 import { fetchPnl } from "./ledger.js";
 import { recordCycle } from "./history.js";
-import { settlePositions, flattenResult, heldCoins, cycleDue, nextDelay, expectOrders, dropSeen, dropUndone, holdOrders, overdue, recentOrders, flattenStale } from "./orders.js";
+import { settlePositions, flattenResult, heldCoins, cycleDue, nextDelay, expectOrders, dropSeen, dropReconciled, justClosed, holdOrders, overdue, recentOrders, flattenStale } from "./orders.js";
 import { attempt } from "./control.js";
 import { stopAlerts, fillAlerts, droppedRequest, savedDrop, laterRequest, droppedText } from "./alerts.js";
 import { keepStops, unprotected, openStops } from "./stops.js";
@@ -203,7 +203,7 @@ async function cycle(reason) {
     // Without a fresh signal, stop fills are still detected (scored with the last known reading) but no block is lifted.
     if (sc.enabled) for (const e of await detectStopFills({ info, owner: creds.owner, book, positions: snap.positions, signal: withLastScores(signal ?? (state.signal ? { ...state.signal, coins: state.signal.coins.map((c) => ({ ...c, score: c.smoothScore ?? c.score })) } : { coins: [] }), out.signalHeld ?? state.signalHeld, state.lastScores), sc, now: Date.now(), canRelease: !!signal })) { say(e.msg, e); if (e.stop) stopEvents.push(e); }
     out.stopEvents = stopEvents;
-    if (overdue(expecting, Date.now()).length) dropUndone(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now(), snap.positions);
+    if (overdue(expecting, Date.now()).length) dropReconciled(expecting, await info.userFillsByTime({ user: creds.owner, startTime: Math.min(...overdue(expecting, Date.now()).map((c) => expecting[c].at)) - 120_000 }), Date.now(), snap.positions);
     } catch (e) { out.stopFillsError = e?.message ?? String(e); out.stopEvents = stopEvents; say(`checking stop fills failed: ${out.stopFillsError}`, { kind: "error" }); }
     // A position that is gone takes its trailing stop with it, before the coin can be opened again.
     for (const coin of Object.keys(book.trail)) if (!snap.positions[coin]?.szi && !expecting[coin]) delete book.trail[coin];
@@ -212,7 +212,7 @@ async function cycle(reason) {
     // Re-entry block: a coin whose stop fired is not re-opened until its signal changes.
     for (const r of out.rows) if (book.blocks[r.coin]) Object.assign(r, { target: r.current, gap: 0, actions: ["BLOCKED"], blocked: book.blocks[r.coin] });
 
-    if (ctl.flatten) out.orders = flattenOrders(snap).filter((o) => !expecting[o.coin]?.closing);
+    if (ctl.flatten) out.orders = flattenOrders(snap).filter((o) => !justClosed(expecting[o.coin], started));
     else out.orders = buildOrders(out.rows, { markets, mids: snap.mids, positions: snap.positions, slippage: cfg.slippage, minOrderUsd: cfg.minOrderUsd });
 
     // Nothing may open or increase a position unless its stop can be looked after.

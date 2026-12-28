@@ -86,7 +86,7 @@ export function stopAlerts(A, out, enabled) {
   const held = out.held ?? Object.values(out.positions ?? {}).filter((p) => Math.abs(p.szi) > 0).length;
   const resting = (out.stops ?? []).filter((x) => x.status === "resting").length;
   const missing = held > 0 && enabled && resting < held;
-  if (out.unsettled?.length && !out.flattenRepeat) msgs.push(`⚠️ The account does not show the new order on ${out.unsettled.join(", ")} yet, so its stop-loss may be missing or the wrong size. Nothing new is opened until it does; the bot keeps checking.${out.overdue?.length ? ` This has lasted over 5 minutes for ${out.overdue.join(", ")}. Please check the account; if what it shows is right, restart the bot.` : ""}`);
+  if (out.unsettled?.length && !out.flattenRepeat) msgs.push(`⚠️ The account does not show the new order on ${out.unsettled.join(", ")} yet, so its stop-loss may be missing or the wrong size. Nothing new is opened until it does; the bot keeps checking.${out.overdue?.length ? ` This has lasted over 5 minutes for ${out.overdue.join(", ")}. Please check the account. The bot carries on once the exchange's list of fills explains what the account shows; a restart does not change that (see "No new positions" in the README).` : ""}`);
   if (missing && !A.stopsMissing) { A.stopsMissing = true; msgs.push(`⚠️ Only ${resting}/${held} positions have a stop-loss resting on the exchange`); }
   else if (!missing && A.stopsMissing) { A.stopsMissing = false; msgs.push(`✅ All ${held} positions have resting stops again`); }
   return msgs;
