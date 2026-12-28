@@ -66,4 +66,6 @@ sudo treering-deploy
 sudo install -m 0755 /opt/treering/deploy/system/treering-deploy /usr/local/sbin/treering-deploy
 ```
 
+If `treering-deploy` reports a failure, do not run the last line: `/opt/treering` is back at the old version, and it would install the old script again.
+
 To run the bot again later: `sudo systemctl enable --now treering.service`. This starts it at once, and it trades for real if live trading is still switched on.

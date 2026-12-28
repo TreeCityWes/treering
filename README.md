@@ -35,7 +35,7 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 
 ## Requirements
 
-- Node.js 22.12+
+- Node.js 22.15+
 - A Hyperliquid account with USDC in perps (or unified account mode)
 - A **trading-only API wallet** (agent) authorized for that account. Agents can trade but cannot withdraw. Never give the bot your main wallet's key.
 - By default every order includes X1's 0.05% builder fee (it's their signal). Approve it once from your account, or set `"builderFee": false`.
