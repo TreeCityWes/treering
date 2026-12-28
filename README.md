@@ -26,12 +26,16 @@ The sizing mirrors X1 Terminal's hosted Auto Trader, and the protections follow 
 | Trailing stop | Arms at +8%, moves to breakeven +0.1%, then trails 8% behind the best price; only tightens |
 | Re-entry block | After a stop fills, the coin is not re-opened until its signal flips, goes flat, leaves the signal, or its weight moves >25% |
 | Daily loss stop | Once down 10% on the UTC day, the bot only reduces or closes |
+| Flatten | Closes every position the bot can trade, then pauses. If the account does not show an earlier order yet, the bot pauses at once and keeps the request until it does. A position you open by hand in that time is closed too. A request is good for 5 minutes, also across a restart; after that it is dropped, the bot pauses and you are told; if Telegram cannot be reached, that message is kept and sent until it is accepted, also after a restart. A stop is removed only once its position is seen to be closed; anything still open keeps its stop and you are told |
+| Stop not confirmed | If a stop can't be placed or checked, the bot tries again within the same cycle, then after 15 s, 30 s and so on without sending other orders. While a position has no stop, or a new one may have none, you are told every cycle. It does not close the position for you |
+| No new positions | Nothing is opened or increased while the stops or their fills can't be checked, a position has no stop, or the account does not show the last order yet (also with "run now"). Closing and reducing carry on. After 5 minutes the bot also accepts any size that the exchange's own list of fills explains, for example if you traded that coin yourself. If the alert still goes on although the account is right: stop the bot, remove the coin from `expecting` in `data/stops.json`, and start it again. A restart alone does not clear it |
+| State not saved | While the bot cannot write its state (a full disk), it sends no new orders but keeps stops up to date |
 | Drawdown stop | Pauses the bot when equity is 15% below its highest value seen (`maxDrawdownPct`, 0 = off). Positions keep their stops; resume when you have looked |
-| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15 |
+| Fail-safes | Skips trading when the signal is unreachable or its newest reading is over 10 minutes old (stops are still kept up to date), an expired API wallet, a missing fee approval or equity under $15. A coin with an invalid score, a history value out of range or no usable history to average, or whose own newest reading is over 10 minutes old, is held, with its stop and re-entry block kept, until its data is good again. If the feed's clock is over 2 minutes ahead of this machine's, the bot does not trade until they are within 30 seconds |
 
 ## Requirements
 
-- Node.js 22+
+- Node.js 22.15+
 - A Hyperliquid account with USDC in perps (or unified account mode)
 - A **trading-only API wallet** (agent) authorized for that account. Agents can trade but cannot withdraw. Never give the bot your main wallet's key.
 - By default every order includes X1's 0.05% builder fee (it's their signal). Approve it once from your account, or set `"builderFee": false`.
@@ -43,15 +47,29 @@ git clone https://github.com/TreeCityWes/treering ~/treering && cd ~/treering
 npm install
 cp .env.agent.example .env.agent && chmod 600 .env.agent   # fill in, see below
 npm test
-npm run once        # one dry-run cycle: reads everything, sends nothing
+npm run once        # one cycle; sends nothing while live is off, which is the default
 ```
+
+`npm run once` follows the live switch: with live on it sends real orders, so don't use it next to a running bot.
 
 `.env.agent` (git-ignored):
 
 ```sh
-X1_ACCOUNT_ADDRESS=0xYourMainAccount      # the account that holds the funds
-X1_AGENT_PRIVATE_KEY=0xApiWalletKey       # trading-only API wallet
-X1_NETWORK=mainnet                        # or testnet
+X1_ACCOUNT_ADDRESS=0xYourMainAccount
+X1_AGENT_PRIVATE_KEY=0xApiWalletKey
+X1_NETWORK=mainnet
+```
+
+The account is the one that holds the funds; the key is the trading-only API wallet's. `X1_NETWORK` is `mainnet` (the default) or `testnet`; the bot refuses to start on anything else. Put nothing after a value on its line, comments included.
+
+Before a first start or an update, check that the bot can use the live feed. This makes one public request and needs no key; `held` should be an empty list:
+
+```bash
+node --input-type=module -e '
+import { fetchSignal } from "./src/hl.js";
+const s = await fetchSignal();
+console.log(s.coins.length, "coins, held:", s.held);
+for (const c of s.coins) console.log(c.coin, c.points.length ? `${Math.round((Date.now() - c.points.at(-1)[0]) / 60000)} min old` : "no history: held");'
 ```
 
 Optional `config.json` (defaults shown):
@@ -98,6 +116,10 @@ npm run watch        # read-only, refreshes every 2s under watch(1)
 
 The layout adapts from 80×24 to 220×60. Without a terminal UI: `node src/ctl.js status | live on|off | pause | resume | run | flatten`.
 
+The CLI and dashboard serialize writes using the `control.json.lock` directory. A busy error means the command was not saved. Check status before retrying. If a crash leaves this directory behind, new trading batches are blocked while protective stop upkeep continues. Stop all writers, verify the control file and outstanding orders, then remove only the empty lock directory before resuming. A pause cannot recall an order already submitted.
+
+Confirmed fills stay pending across restarts until reconciled. A legacy record without a target may need operator reconciliation. Stop replacements can briefly overlap while the new resting order is confirmed.
+
 <p align="center">
   <img src="docs/screenshots/standard.png" width="64%" alt="Standard layout, 120×40">
   <img src="docs/screenshots/compact.png" width="34%" alt="Compact layout, 80×24">
@@ -116,6 +138,17 @@ cp deploy/treering-watchdog.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now treering-watchdog.timer
 ```
 
+## Reports and replays
+
+These only read data. Except for `npm run pnl`, they use the bot's own history in `data/history` (pass `--dir` for another place).
+
+| Command | Shows |
+|---|---|
+| `npm run pnl` | P&L since the start point, by coin, and the paper scoreboard (reads the account from Hyperliquid) |
+| `npm run replay` | The recorded history replayed under other settings. `-- --candles` also fetches public 1-minute prices, for stops between cycles |
+| `node scripts/day.js` | What the bot did in the last 24 hours |
+| `node scripts/edge.js` | How often the signal's direction was right |
+
 ## Project layout
 
 | Path | What |
@@ -123,6 +156,7 @@ systemctl --user daemon-reload && systemctl --user enable --now treering-watchdo
 | `src/bot.js` | The cycle: signal → targets → orders → stop sync → alerts |
 | `src/strategy.js` | Target sizing and order building (pure, tested) |
 | `src/stops.js` | Hard stop, trailing stop, re-entry block, exchange sync |
+| `src/orders.js` | Order results, waiting for the account to catch up, flatten outcome (pure, tested) |
 | `src/hl.js` | Hyperliquid reads, signal fetch, order sending |
 | `src/tui.js`, `src/tui/` | Dashboard |
 | `src/alerts.js`, `src/watchdog.js` | Telegram alerts and the watchdog |

@@ -1,6 +1,7 @@
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { privateKeyToAccount } from "viem/accounts";
 import { SIGNAL_URL, X1_BUILDER } from "./config.js";
+import { orderStatuses } from "./orders.js";
 
 /** Read-only client: public info calls need no key. */
 export function makeInfo(network) {
@@ -16,55 +17,110 @@ export function makeClients({ owner, key, network }) {
   return { agent: account.address, info: new InfoClient({ transport }), exchange: new ExchangeClient({ transport, wallet: account, isTestnet }) };
 }
 
-/** asset id + size decimals for each configured market (xyz = HIP-3 builder dex). */
-export async function loadMarkets(info, coins) {
+/**
+ * asset id + size decimals for each market (xyz = HIP-3 builder dex). A market that is missing or
+ * delisted is an error if it is in `required`; otherwise it is left out and reported to onSkip.
+ */
+export async function loadMarkets(info, coins, { required = coins, onSkip = () => {} } = {}) {
   const dexes = [...new Set(coins.map((c) => (c.includes(":") ? c.split(":")[0] : "")))];
   const perpDexs = await info.perpDexs();
   const out = {};
   for (const dex of dexes) {
-    const meta = await info.meta(dex ? { dex } : undefined);
     const dexIdx = dex ? perpDexs.findIndex((d) => d?.name === dex) : 0;
-    if (dex && dexIdx < 1) throw new Error(`Unknown perp dex ${dex}`);
+    if (dex && dexIdx < 1) {
+      if (required.some((c) => c.startsWith(`${dex}:`))) throw new Error(`Unknown perp dex ${dex}`);
+      continue;
+    }
+    const meta = await info.meta(dex ? { dex } : undefined);
     meta.universe.forEach((u, i) => {
       if (!coins.includes(u.name)) return;
-      if (u.isDelisted) throw new Error(`${u.name} is delisted`);
+      if (u.isDelisted) {
+        if (required.includes(u.name)) throw new Error(`${u.name} is delisted`);
+        return;
+      }
       out[u.name] = { asset: dex ? 100000 + dexIdx * 10000 + i : i, szDecimals: u.szDecimals, maxLeverage: u.maxLeverage, dex };
     });
   }
-  const missing = coins.filter((c) => !out[c]);
-  if (missing.length) throw new Error(`Markets not found on Hyperliquid: ${missing.join(", ")}`);
+  const missing = coins.filter((c) => !out[c]), needed = missing.filter((c) => required.includes(c));
+  if (needed.length) throw new Error(`Markets not found on Hyperliquid: ${needed.join(", ")}`);
+  if (missing.length) onSkip(missing);
   return out;
 }
+
+// Clock difference allowed between the feed and this machine before a reading counts as future-dated.
+export const MAX_CLOCK_SKEW_MS = 120_000;
+// Once a feed clock was refused, it has to come back within this before it is accepted again, so that a
+// difference close to the limit does not switch trading on and off.
+export const CLOCK_OK_MS = 30_000;
+const validScore = (s) => Number.isFinite(s) && Math.abs(s) <= 100;
+// A history entry is [time, score], with null for "no reading then". One that isn't is skipped; one with a number out of range
+// makes the coin unusable, because the number may be wrong in more places than that one.
+const isPoint = (h) => Array.isArray(h) && Number.isFinite(h[0]) && h[0] > 0 && (h[1] === null || typeof h[1] === "number");
+const inRange = (h, now) => h[0] <= now + MAX_CLOCK_SKEW_MS && (h[1] === null || validScore(h[1]));
 
 /**
  * Shape the signal payload. `timestamp` is when the scores were last computed: the newest point in
  * the per-coin history, which the API appends about every 3 minutes. The payload's `now` is only
  * the server clock at request time, so it would look fresh even if the feed had frozen; it is the
  * fallback (`timestampFrom: "server"`) when the payload carries no history.
+ *
+ * The score and every history point are checked, because decisions use the average of the history.
+ * A coin with an invalid score, or a history value out of range, is left out and listed in `held`: its
+ * position is held and its re-entry block stays, since nothing is known about it. History entries of the
+ * wrong shape are skipped. A payload with no usable coin or no usable time throws, which the bot treats
+ * as "signal unavailable".
+ *
+ * A server clock (`now`) more than maxSkew ahead of this machine's also throws, with `clock: true` on
+ * the error. It is judged on that clock because the newest history point is anything from 0 to 3 minutes
+ * old, and would be inside the limit in one cycle and outside it in the next.
  */
-export function parseSignal(data) {
-  if (!Array.isArray(data?.coins)) throw new Error("Signal API returned no coins");
-  let dataTs = 0;
+export function parseSignal(data, now = Date.now(), maxSkew = MAX_CLOCK_SKEW_MS) {
+  if (!Array.isArray(data?.coins) || !data.coins.length) throw new Error("Signal API returned no coins");
+  const clock = data.ts ?? data.timestamp ?? data.now, server = Number.isFinite(data.now) ? data.now : clock;
+  const clockError = (ms) => Object.assign(new Error(`the feed's clock is ${Math.round(ms / 60_000)} min ahead of this server's; check the server's time`), { clock: true });
+  if (Number.isFinite(server) && server - now > maxSkew) throw clockError(server - now);
+  let dataTs = 0, ahead = 0;
+  const held = [], points = (c) => (Array.isArray(c.history) ? c.history.filter(isPoint) : []);
   const coins = data.coins
-    .filter((c) => c && typeof c.coin === "string" && (c.score === null || (Number.isFinite(c.score) && Math.abs(c.score) <= 100)))
+    .filter((c) => {
+      if (!c || typeof c.coin !== "string") return false;
+      const ok = (c.score === null || validScore(c.score)) && points(c).every((h) => inRange(h, now));
+      if (!ok) held.push(c.coin);
+      return ok;
+    })
     .map((c) => {
-      const hist = Array.isArray(c.history) ? c.history.filter((h) => Array.isArray(h)) : [];
-      for (const h of hist) if (Number.isFinite(h[0]) && h[0] > dataTs) dataTs = h[0];
+      const hist = points(c);
+      const ts = hist.reduce((n, h) => Math.max(n, h[0]), 0);
+      if (ts > dataTs) dataTs = ts;
       return { coin: c.coin, score: c.score, label: c.label, tradersLong: c.tradersLong, tradersShort: c.tradersShort,
         posScore: c.posScore, flowScore: c.flowScore, pctLong: c.pctLong, net: c.net, flow1h: c.flow1h, flow24h: c.flow24h, vol24h: c.vol24h, dominantShare: c.dominant?.share,
+        ...(ts ? { ts } : {}), // newest history time of this coin
         history: hist.map((h) => h[1]).filter(Number.isFinite),
         // [timestamp, score] pairs over the last ~24h, for smoothing (see smoothSignal).
         points: hist.filter((h) => Number.isFinite(h[0]) && Number.isFinite(h[1])) };
     });
-  const now = data.ts ?? data.timestamp ?? data.now;
-  const serverNow = typeof now === "number" ? now : null;
-  return { coins, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
+  // Nothing usable because of the time alone: most likely one of the two clocks is wrong.
+  for (const t of [clock, ...data.coins.flatMap((c) => (c ? points(c).map((h) => h[0]) : []))]) if (Number.isFinite(t)) ahead = Math.max(ahead, t - now);
+  const clockWrong = () => { if (ahead > MAX_CLOCK_SKEW_MS) throw clockError(ahead); };
+  if (!coins.length) { clockWrong(); throw new Error("Signal API returned no usable coins"); }
+  const serverNow = Number.isFinite(clock) && clock > 0 && clock <= now + MAX_CLOCK_SKEW_MS ? clock : null;
+  if (!dataTs && !serverNow) { clockWrong(); throw new Error("Signal API returned no usable timestamp"); }
+  return { coins, held, timestamp: dataTs || serverNow, serverNow, timestampFrom: dataTs ? "history" : "server" };
 }
 
+let clockRefused = false; // the last reading was refused because of its clock
 export async function fetchSignal() {
   const res = await fetch(SIGNAL_URL, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
   if (!res.ok) throw new Error(`Signal API HTTP ${res.status}`);
-  return parseSignal(await res.json());
+  const data = await res.json();
+  try {
+    const signal = parseSignal(data, Date.now(), clockRefused ? CLOCK_OK_MS : MAX_CLOCK_SKEW_MS);
+    clockRefused = false;
+    return signal;
+  } catch (e) {
+    if (e.clock) clockRefused = true;
+    throw e;
+  }
 }
 
 /** Everything a cycle needs about the owner account, read with public info calls. */
@@ -121,18 +177,20 @@ export async function minuteCandles(info, coins, from, to) {
 export async function sendOrders(exchange, orders, builderFee) {
   const req = { orders: orders.map((o) => o.wire), grouping: "na" };
   if (builderFee) req.builder = X1_BUILDER;
-  // The SDK throws when any order in the batch is rejected; Hyperliquid still processes the others.
-  // Turn that into per-order results so one rejection never aborts the cycle (or the stop sync).
+  // Never throws, so one rejection cannot abort the cycle (or the stop sync). `unknown` marks a request
+  // that got no answer from the exchange, such as a timeout: the orders may still have gone through.
   let statuses;
-  try { statuses = (await exchange.order(req)).response?.data?.statuses ?? []; }
+  try { statuses = await orderStatuses(exchange, req); }
   catch (e) {
-    statuses = e?.response?.response?.data?.statuses;
-    if (!Array.isArray(statuses)) return orders.map((o) => ({ coin: o.coin, tag: o.tag, error: e.message ?? String(e) }));
+    const refused = e?.name === "ApiRequestError" && e.response?.status === "err";
+    return orders.map((o) => ({ coin: o.coin, tag: o.tag, isBuy: o.wire.b, error: e.message ?? String(e), ...(refused ? {} : { unknown: true }) }));
   }
-  return statuses.map((s, i) => ({
-    coin: orders[i].coin, tag: orders[i].tag,
-    ...(s.filled ? { filled: Number(s.filled.totalSz), avgPx: Number(s.filled.avgPx) } : {}),
-    ...(s.resting ? { resting: s.resting.oid } : {}),
-    ...(s.error ? { error: s.error } : {}),
-  }));
+  return orders.map((o, i) => {
+    const result = { coin: o.coin, tag: o.tag, isBuy: o.wire.b };
+    const s = statuses[i], filled = Number(s?.filled?.totalSz);
+    if (s?.error && !s.filled && !s.resting) return { ...result, error: s.error };
+    if (Number.isFinite(filled) && filled > 0 && !s.error && !s.resting)
+      return { ...result, filled, avgPx: Number(s.filled.avgPx), oid: s.filled.oid };
+    return { ...result, unknown: true, error: "no definitive IOC result", ...(s?.resting ? { resting: s.resting.oid } : {}) };
+  });
 }

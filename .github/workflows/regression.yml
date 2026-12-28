@@ -1,0 +1,27 @@
+name: Offline regression
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check Linux deployment test prerequisites
+        run: |
+          test "$(id -u)" != 0
+          flock --version
+          sh -n deploy/system/treering-deploy
+      - run: npm test

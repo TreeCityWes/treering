@@ -47,5 +47,25 @@ For an offsite copy put `TREERING_BACKUP_REMOTE=<rclone destination>` in `/etc/t
 treering tui            # dashboard
 treering status         # or: pnl, pause, resume, live on|off, flatten, logs -f
 treering restart        # no password
-sudo treering-deploy    # pull origin/main, run the tests, restart between cycles
+sudo treering-deploy    # pull origin/main, run the tests, restart between cycles if it is running
 ```
+
+If the install or the tests fail, `treering-deploy` goes back to the version that was running and does not restart the bot. Its logs are in `/var/log/treering-deploy` (root only).
+A bot that is stopped stays stopped: the deploy says so, and `treering start` starts it. Only one deploy runs at a time; a second one exits without changing anything.
+
+`treering-deploy` updates `/opt/treering` only. When a file in `deploy/system` changes, repeat its `install` line above, including for `treering-deploy` itself.
+
+### Upgrading from the first version of treering-deploy
+
+The first version restarts the bot whenever its service is enabled, even if you had stopped it. A deploy runs the script that is already installed, so the first deploy after this change still behaves that way. To keep a stopped bot stopped, turn the service off first:
+
+```sh
+sudo systemctl disable --now treering.service
+systemctl is-enabled treering.service; systemctl is-active treering.service    # must print: disabled, inactive
+sudo treering-deploy
+sudo install -m 0755 /opt/treering/deploy/system/treering-deploy /usr/local/sbin/treering-deploy
+```
+
+If `treering-deploy` reports a failure, do not run the last line: `/opt/treering` is back at the old version, and it would install the old script again.
+
+To run the bot again later: `sudo systemctl enable --now treering.service`. This starts it at once, and it trades for real if live trading is still switched on.
